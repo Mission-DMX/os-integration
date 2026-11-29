@@ -4,9 +4,26 @@ Documentation=man:rauc(1)
 # Run after the current slot has been marked good — attempting an
 # install before mark-good would set `other_TRY=0` on a slot that
 # itself hasn't yet earned the "good" verdict, defeating the A/B
-# fallback contract.
-After=mdmx-bootcheck.service graphical.target
-Wants=mdmx-bootcheck.service
+# fallback contract. We chain after the meta-rauc service (the
+# authoritative mark-good path) AND after our own mdmx-bootcheck as
+# a belt-and-suspenders fallback for its grub-editenv branch.
+#
+# Earlier revisions used WantedBy=graphical.target + After=graphical.target
+# which silently never fired on serial-console boots (no sway autologin,
+# so graphical.target never reached). By the time graphical came up
+# later, mdmx-updater.timer had already cleared pending.json under us.
+# multi-user.target is the right boundary: rauc.service is up, /home is
+# bind-mounted, /boot/efi is mounted — everything sync-slot actually
+# needs — and it's reached on every boot regardless of session type.
+After=rauc-mark-good.service mdmx-bootcheck.service
+Wants=rauc-mark-good.service
+# Race with mdmx-updater.timer worth noting but not fighting: that
+# timer fires at OnBootSec=10min. Our sync install finishes in
+# ~1min on target hardware, well inside the window. If it ever
+# overruns, mdmx-updater's clear_pending() will delete the already-
+# open bundle under rauc; the open fd keeps it readable until the
+# install finishes, and our later `rm -f "$PENDING"` is a no-op on a
+# missing file. No lock needed.
 # Skip the unit entirely when there's nothing pending — avoids the
 # nuisance of a "mdmx-sync-slot: no pending marker" journal line on
 # every boot that didn't come from a RAUC install.
@@ -19,4 +36,4 @@ StandardOutput=journal
 StandardError=journal
 
 [Install]
-WantedBy=graphical.target
+WantedBy=multi-user.target

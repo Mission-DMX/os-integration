@@ -1,8 +1,20 @@
 [Unit]
 Description=Mark current boot slot as good via RAUC (with grubenv fallback)
 Documentation=man:rauc(1) man:grub-editenv(1)
-After=graphical.target sway.service rauc.service
-Wants=graphical.target
+# Earlier we hung off graphical.target / sway.service, which meant a
+# boot into the serial console (no sway autologin) never triggered
+# this unit — and the rauc-mark-good side effects (slot bookkeeping
+# in /var/lib/rauc, grubenv TRY reset) silently never happened,
+# defeating the whole A/B fallback contract. multi-user.target is
+# the right boundary: rauc.service is up, /boot/efi is mounted
+# (via the fstab entry from mdmx-image-postprocess), and it's
+# reached on every boot regardless of session type.
+#
+# Note: meta-rauc ships rauc-mark-good.service doing the same rauc
+# call. We keep this one running too for its grub-editenv fallback
+# in case rauc's grub backend ever can't speak to the ESP — the
+# second `rauc status mark-good` is idempotent.
+After=rauc.service
 ConditionPathExists=/boot/efi/EFI/BOOT/grubenv
 
 [Service]
@@ -11,4 +23,4 @@ ExecStart=/usr/sbin/mdmx-bootcheck.sh
 RemainAfterExit=yes
 
 [Install]
-WantedBy=graphical.target
+WantedBy=multi-user.target

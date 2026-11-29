@@ -1,8 +1,12 @@
 SUMMARY = "Reset A/B boot try counter after a healthy boot"
-DESCRIPTION = "Placeholder for rauc-mark-good until meta-rauc is added. \
-A systemd oneshot wired into graphical.target reads rauc.slot= from the \
-kernel command line and clears ${slot}_TRY in the ESP grubenv, so GRUB's \
-next boot picks the same slot instead of falling through to the fallback."
+DESCRIPTION = "Redundant companion to meta-rauc's rauc-mark-good.service. \
+A systemd oneshot wired into multi-user.target invokes 'rauc status \
+mark-good booted' (keeping both /var/lib/rauc state and grubenv TRY \
+counters in sync), and falls back to direct grub-editenv manipulation \
+if the rauc call fails — useful if the rauc D-Bus service isn't \
+reachable on a given boot. graphical.target is NOT used; this image \
+has no display manager, so that target is never activated and any \
+unit wired into it silently never runs."
 
 LICENSE = "BSD-3-Clause"
 LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/BSD-3-Clause;md5=550794465ba0ec5312d6919e203a55f9"
