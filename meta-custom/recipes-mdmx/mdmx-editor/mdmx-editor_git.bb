@@ -10,9 +10,9 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=1ebbd3e34237af26da5dc08a4e440464"
 # symlinks into submodules/resources/, notably logo.png that Nuitka's
 # --linux-icon flag reads. Without submodules the symlinks are dangling
 # and the compile aborts on "icon path does not exist".
-SRC_URI = "gitsm://github.com/Mission-DMX/Project-Editor.git;protocol=https;branch=main;name=editor"
+SRC_URI = "gitsm://github.com/Mission-DMX/Project-Editor.git;protocol=https;branch=prop-cue-wizard-wiring;name=editor"
 
-SRCREV = "23c7904a05a649045c20851d79bdfc5b903dc9c4"
+SRCREV = "28d93e91ea1d13d75812d91d9eb9f2f083ec6cea"
 PV = "1.3.0+git${SRCPV}"
 
 S = "${WORKDIR}/git"

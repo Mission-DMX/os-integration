@@ -50,6 +50,9 @@ TTYVTDisallocate=yes
 ExecStart=/bin/sh -c 'trap "" INT QUIT; . /etc/profile.d/mdmx-tz.sh 2>/dev/null; exec /usr/bin/dbus-run-session -- /usr/bin/sway'
 Restart=on-failure
 RestartSec=5
+# Default is 90s; pin it explicitly so a future systemd default
+# tightening doesn't cut fish's "stop\n" → SIGINT → SIGKILL drain window.
+TimeoutStopSec=90
 
 [Install]
 WantedBy=multi-user.target

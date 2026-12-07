@@ -78,16 +78,36 @@ def main() -> int:
         print(f"[fish-monitor] received signal {signum}, shutting down",
               flush=True)
         if child and child.poll() is None:
-            child.terminate()
+            # New fish exits on either "stop\n" on stdin or SIGINT.
+            # SIGTERM is handled too (upstream patch) but stdin is more
+            # reliable here — the monitor owns the pipe fd end-to-end,
+            # so it still works after foot has already torn down.
             try:
-                child.wait(timeout=5)
+                if child.stdin and not child.stdin.closed:
+                    child.stdin.write(b"stop\n")
+                    child.stdin.flush()
+                    child.stdin.close()
+            except (BrokenPipeError, OSError) as exc:
+                print(f"[fish-monitor] stdin write failed: {exc}",
+                      file=sys.stderr, flush=True)
+            try:
+                child.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                child.kill()
+                print("[fish-monitor] 'stop' unanswered; sending SIGINT",
+                      file=sys.stderr, flush=True)
+                child.send_signal(signal.SIGINT)
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    print("[fish-monitor] SIGINT unanswered; killing",
+                          file=sys.stderr, flush=True)
+                    child.kill()
         write_status("stopped")
         sys.exit(0)
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
+    signal.signal(signal.SIGHUP, _shutdown)
 
     while True:
         cleanup_sockets()
@@ -95,7 +115,7 @@ def main() -> int:
         print(f"[fish-monitor] starting {FISH_BIN}", flush=True)
 
         try:
-            child = subprocess.Popen([FISH_BIN])
+            child = subprocess.Popen([FISH_BIN], stdin=subprocess.PIPE)
         except FileNotFoundError:
             write_status("crashed", f"{FISH_BIN} not installed")
             notify("Fish not installed",
