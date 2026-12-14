@@ -24,6 +24,7 @@ S = "${UNPACKDIR}"
 SRC_URI = " \
     file://console-settings-daemon.py \
     file://install-touch-quirks \
+    file://waybar-ipaddr \
     file://60-console-settings.conf \
     file://50-console-settings.rules \
     file://console-settings-tmpfiles.conf \
@@ -90,7 +91,11 @@ RDEPENDS:${PN} = " \
     python3-threading \
     fontconfig-utils \
     cabextract \
+    iproute2 \
 "
+# iproute2 powers the waybar-ipaddr helper installed below (needs
+# `ip -json addr show`). Belongs here rather than in sway-autostart
+# because the script ships with this recipe.
 # ttf-hack / python3-netclient+compression+threading / fontconfig-utils /
 # cabextract back the optional first-boot font download page. The daemon
 # fetches tarballs into ~/.local/share/fonts/<group>/ and runs fc-cache;
@@ -109,6 +114,12 @@ do_install() {
     install -d ${D}${libexecdir}/console-settings-daemon
     install -m 0755 ${S}/install-touch-quirks \
         ${D}${libexecdir}/console-settings-daemon/install-touch-quirks
+
+    # waybar's custom/ipaddr module execs this on every poll interval.
+    # Same libexec dir as install-touch-quirks — the script is not a
+    # user-facing command, just a status-bar data source.
+    install -m 0755 ${S}/waybar-ipaddr \
+        ${D}${libexecdir}/console-settings-daemon/waybar-ipaddr
 
     install -d ${D}${sysconfdir}/sway/config.d
     install -m 0644 ${S}/60-console-settings.conf \
@@ -142,6 +153,7 @@ do_install() {
 FILES:${PN} = " \
     ${bindir}/console-settings-daemon \
     ${libexecdir}/console-settings-daemon/install-touch-quirks \
+    ${libexecdir}/console-settings-daemon/waybar-ipaddr \
     ${sysconfdir}/sway/config.d/60-console-settings.conf \
     ${sysconfdir}/libinput/local-overrides.quirks \
     ${datadir}/polkit-1/rules.d/50-console-settings.rules \

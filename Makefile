@@ -2,7 +2,17 @@
 
 POKY_DIR := poky
 BUILD_DIR := build
-DEPLOY_DIR := $(BUILD_DIR)/tmp/deploy/images/qemux86-64
+
+# The MACHINE this build targets. Defaults to qemux86-64 for local QEMU
+# testing; CI workflows (.github/workflows/) override to
+# intel-skylake-64 for deploy images via `make MDMX_MACHINE=... build`.
+# bitbake reads MACHINE from build/conf/local.conf (CI appends the
+# override there); this Make variable only drives the deploy-path
+# templating below so `xz`, factory staging, and `publish` resolve to
+# the right subdirectory under tmp/deploy/images/.
+MDMX_MACHINE ?= qemux86-64
+
+DEPLOY_DIR := $(BUILD_DIR)/tmp/deploy/images/$(MDMX_MACHINE)
 # Named `os-updates` (not `updates`) so the directory's basename matches
 # the HTTP root segment it's deployed under — deploy.bash copies the
 # source directory into the destination preserving its name, so staging
@@ -22,7 +32,7 @@ BRIDGE ?= virbr0
 OVMF_CODE ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 
-WIC_IMAGE := $(BUILD_DIR)/tmp/deploy/images/qemux86-64/core-image-minimal-qemux86-64.rootfs.wic
+WIC_IMAGE := $(DEPLOY_DIR)/core-image-minimal-$(MDMX_MACHINE).rootfs.wic
 NVRAM := $(BUILD_DIR)/ovmf_vars.fd
 
 # QEMU-only virtual disk: a qcow2 overlay on top of the WIC. The WIC's
@@ -34,6 +44,20 @@ NVRAM := $(BUILD_DIR)/ovmf_vars.fd
 # headroom; writes land in the qcow2 file, the WIC stays pristine.
 QEMU_DISK := $(BUILD_DIR)/qemu-disk.qcow2
 QEMU_DISK_SIZE ?= 64G
+
+# Build-time switch picked up by sway-autostart's do_install:append.
+# "pixman" causes a systemd drop-in to be installed that pins
+# WLR_RENDERER=pixman; anything else (including empty) skips the
+# drop-in and sway autoselects GBM/EGL via Mesa's iris driver on the
+# Intel iGPU. Default here is "pixman" because Makefile-driven builds
+# target QEMU testing (virtio-gpu, where GBM is flaky). CI workflows
+# build deploy images for real Intel hardware and override via
+# `make MDMX_SWAY_RENDERER= build` to clear the var. The value is
+# plumbed into bitbake's data store via build/conf/auto.conf (see the
+# auto.conf target below) — env-passthrough won't work here because
+# BB_ENV_PASSTHROUGH_ADDITIONS is consumed from the shell env before
+# conf parsing, so setting it in local.conf is a no-op.
+MDMX_SWAY_RENDERER ?= pixman
 
 $(BUILD_DIR)/init:
 	echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns || echo "WARN: User NS was not explicetly enabled."
@@ -48,6 +72,17 @@ build/conf/bblayers.conf: config/bblayers.conf
 build/conf/local.conf: config/local.conf
 	cp config/local.conf build/conf/local.conf
 
+# auto.conf carries the per-invocation build-automation knob
+# (MDMX_SWAY_RENDERER today; add more here if other recipe switches
+# need to vary across Makefile vs CI). It's regenerated on every build
+# so command-line overrides (`make MDMX_SWAY_RENDERER= build`) take
+# effect immediately. auto.conf is parsed by bitbake AFTER local.conf,
+# so these writes win over anything CI already appended to local.conf.
+# Phony target: no file-level caching, run every time.
+.PHONY: build/conf/auto.conf
+build/conf/auto.conf: $(BUILD_DIR)/init
+	@printf 'MDMX_SWAY_RENDERER = "%s"\n' "$(MDMX_SWAY_RENDERER)" > build/conf/auto.conf
+
 # Pre-fetch every recipe's sources (--runall=fetch) without running
 # compile/package/image tasks. Used by CI to split a hours-long build
 # from the minutes-long network-sensitive phase: a GitHub flake retried
@@ -55,12 +90,12 @@ build/conf/local.conf: config/local.conf
 # the build so far. Not a dependency of `build` itself — bitbake's own
 # fetch-on-demand is fine for local developer flows, and forcing a
 # fetch pass on every `make build` would double the fetcher work.
-fetch: $(BUILD_DIR)/init build/conf/local.conf build/conf/bblayers.conf $(KEYS_DIR)/trust-bundle.pem
+fetch: $(BUILD_DIR)/init build/conf/local.conf build/conf/bblayers.conf build/conf/auto.conf $(KEYS_DIR)/trust-bundle.pem
 	bash -c "cd $(POKY_DIR) && source oe-init-build-env ../$(BUILD_DIR) && bitbake --runall=fetch core-image-minimal mdmx-rauc-bundle"
 
-build: $(BUILD_DIR)/init build/conf/local.conf build/conf/bblayers.conf $(KEYS_DIR)/trust-bundle.pem
+build: $(BUILD_DIR)/init build/conf/local.conf build/conf/bblayers.conf build/conf/auto.conf $(KEYS_DIR)/trust-bundle.pem
 	bash -c "cd $(POKY_DIR) && source oe-init-build-env ../$(BUILD_DIR) && bitbake core-image-minimal"
-	xz -f -9 --keep build/tmp/deploy/images/qemux86-64/core-image-minimal-qemux86-64.rootfs.wic
+	xz -f -9 --keep $(WIC_IMAGE)
 
 # The RAUC bundle recipe (mdmx-rauc-bundle) packages the just-built
 # rootfs into a verity-format .raucb signed with the classical RSA key
@@ -73,7 +108,7 @@ build-bundle: build
 # Produce a WIC that bakes `nokaslr` into GRUB's kernel cmdline so the
 # qemu gdb stub can find kernel symbols reliably. Overrides WKS_FILE
 # via the environment for a single bitbake invocation.
-build-debug: $(BUILD_DIR)/init build/conf/local.conf build/conf/bblayers.conf $(KEYS_DIR)/trust-bundle.pem
+build-debug: $(BUILD_DIR)/init build/conf/local.conf build/conf/bblayers.conf build/conf/auto.conf $(KEYS_DIR)/trust-bundle.pem
 	bash -c "cd $(POKY_DIR) && source oe-init-build-env ../$(BUILD_DIR) && WKS_FILE=mdmx-ab-debug.wks.in bitbake core-image-minimal"
 
 # Bootstrap dev signing material and stage the trust bundle where the

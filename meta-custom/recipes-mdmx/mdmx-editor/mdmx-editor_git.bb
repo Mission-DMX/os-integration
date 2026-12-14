@@ -12,7 +12,7 @@ LIC_FILES_CHKSUM = "file://LICENSE;md5=1ebbd3e34237af26da5dc08a4e440464"
 # and the compile aborts on "icon path does not exist".
 SRC_URI = "gitsm://github.com/Mission-DMX/Project-Editor.git;protocol=https;branch=prop-cue-wizard-wiring;name=editor"
 
-SRCREV = "28d93e91ea1d13d75812d91d9eb9f2f083ec6cea"
+SRCREV = "9c37b729c84b0bbacfa9c3321d0c50ae573d2a39"
 PV = "1.3.0+git${SRCPV}"
 
 S = "${WORKDIR}/git"

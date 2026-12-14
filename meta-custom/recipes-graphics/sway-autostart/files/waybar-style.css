@@ -30,6 +30,7 @@ window#waybar {
 #window,
 #cpu,
 #memory,
+#custom-ipaddr,
 #clock {
     padding: 0 10px;
 }
@@ -102,6 +103,14 @@ window#waybar {
 
 #memory {
     color: #b8e6b8;
+}
+
+#custom-ipaddr {
+    color: #c0c0ff;
+}
+
+#custom-ipaddr.offline {
+    color: #ff8080;
 }
 
 #custom-fish.running {

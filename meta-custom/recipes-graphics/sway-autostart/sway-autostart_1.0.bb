@@ -6,6 +6,7 @@ S = "${UNPACKDIR}"
 
 SRC_URI = " \
     file://sway.service \
+    file://10-qemu-renderer.conf \
     file://pulseaudio.service \
     file://50-system-server.conf \
     file://40-mako.conf \
@@ -17,6 +18,15 @@ SRC_URI = " \
     file://sway-env.sh \
     file://mdmx-tz.sh \
 "
+
+# MDMX_SWAY_RENDERER is a build-time switch set by the top-level
+# Makefile's QEMU targets (prepended to each bitbake invocation,
+# mirroring the WKS_FILE pattern in `make build-debug`). Deploy builds
+# (GitHub workflows) leave it unset, so the QEMU renderer drop-in is
+# NOT installed and sway autoselects GBM/EGL via Mesa's iris driver on
+# the Intel iGPU. The variable is in BB_ENV_PASSTHROUGH_ADDITIONS
+# (config/local.conf) so bitbake actually sees the env var.
+MDMX_SWAY_RENDERER ??= ""
 
 inherit allarch systemd
 
@@ -54,10 +64,26 @@ do_install() {
     # XDG runtime path and errors out with "Connection refused".
     install -d ${D}${sysconfdir}/pulse/client.conf.d
     install -m 0644 ${S}/50-system-server.conf ${D}${sysconfdir}/pulse/client.conf.d/
+
+    # QEMU-only renderer pin — see MDMX_SWAY_RENDERER comment above.
+    if [ "${MDMX_SWAY_RENDERER}" = "pixman" ]; then
+        install -d ${D}${systemd_system_unitdir}/sway.service.d
+        install -m 0644 ${S}/10-qemu-renderer.conf \
+            ${D}${systemd_system_unitdir}/sway.service.d/10-qemu-renderer.conf
+    fi
 }
+
+# Make bitbake include MDMX_SWAY_RENDERER's value in do_install's task
+# signature. Without this the var reference inside a shell `if` isn't
+# consistently detected as a vardep, which means flipping between
+# "pixman" and "" (Makefile QEMU vs CI deploy) doesn't invalidate the
+# sstate cache — bitbake happily reuses a no-op install from a previous
+# build and the drop-in never shows up.
+do_install[vardeps] += "MDMX_SWAY_RENDERER"
 
 FILES:${PN} = " \
     ${systemd_system_unitdir}/sway.service \
+    ${systemd_system_unitdir}/sway.service.d/10-qemu-renderer.conf \
     ${systemd_system_unitdir}/pulseaudio.service \
     ${sysconfdir}/sway/config.d/40-mako.conf \
     ${sysconfdir}/sway/config.d/50-waybar.conf \
@@ -69,3 +95,5 @@ FILES:${PN} = " \
     ${sysconfdir}/profile.d/mdmx-tz.sh \
     ${sysconfdir}/pulse/client.conf.d/50-system-server.conf \
 "
+# The 10-qemu-renderer.conf entry is harmless on deploy builds where the
+# file isn't installed — packaging just skips missing paths.

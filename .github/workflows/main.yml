@@ -127,6 +127,13 @@ jobs:
           DL_DIR = "/var/tmp/mdmx-yocto-dl"
           BB_NUMBER_THREADS = "4"
           PARALLEL_MAKE = "-j 4"
+          # Deploy builds target real Intel hardware (Core i5-1340P
+          # etc.); switch MACHINE from the qemux86-64 default to
+          # intel-skylake-64 so the image picks up intel-microcode, the
+          # correct Skylake-and-newer tune, and the Intel iGPU hwcodecs
+          # (intel-media-driver / vpl-gpu-rt / gstreamer-vaapi). The
+          # DEFAULTTUNE pin in config/local.conf keeps -march aligned.
+          MACHINE = "intel-skylake-64"
           EOF
 
       - name: Fetch all sources
@@ -137,9 +144,14 @@ jobs:
         # everything (polkit, …) so a single flake used to stop the whole
         # build. Three attempts with a short backoff turns a flake into
         # a non-event; a real breakage still fails the job.
+        #
+        # MDMX_SWAY_RENDERER= clears the Makefile's "pixman" default so
+        # sway-autostart's do_install:append skips installing the
+        # QEMU-renderer drop-in. Deploy images use GBM/EGL via Mesa's
+        # iris driver on the Intel iGPU.
         run: |
           for attempt in 1 2 3; do
-            if make fetch; then
+            if make MDMX_SWAY_RENDERER= MDMX_MACHINE=intel-skylake-64 fetch; then
               exit 0
             fi
             echo "::warning ::make fetch failed on attempt $attempt/3; retrying after short pause"
@@ -160,7 +172,7 @@ jobs:
         # a job failure; a flake clears on attempt two or three.
         run: |
           for attempt in 1 2 3; do
-            if make build; then
+            if make MDMX_SWAY_RENDERER= MDMX_MACHINE=intel-skylake-64 build; then
               exit 0
             fi
             echo "::warning ::make build failed on attempt $attempt/3; retrying after short pause"
@@ -169,13 +181,13 @@ jobs:
           exit 1
 
       - name: Build & sign RAUC bundle, stage update repo
-        run: make publish
+        run: make MDMX_SWAY_RENDERER= MDMX_MACHINE=intel-skylake-64 publish
 
       - name: Stage factory image under a clean name
         run: |
           mkdir -p build/factory-stage
-          cp build/tmp/deploy/images/qemux86-64/core-image-minimal-qemux86-64.rootfs.wic.xz   build/factory-stage/mdmx-os-factory.wic.xz
-          cp build/tmp/deploy/images/qemux86-64/core-image-minimal-qemux86-64.rootfs.wic.bmap build/factory-stage/mdmx-os-factory.wic.bmap
+          cp build/tmp/deploy/images/intel-skylake-64/core-image-minimal-intel-skylake-64.rootfs.wic.xz   build/factory-stage/mdmx-os-factory.wic.xz
+          cp build/tmp/deploy/images/intel-skylake-64/core-image-minimal-intel-skylake-64.rootfs.wic.bmap build/factory-stage/mdmx-os-factory.wic.bmap
 
       - name: Publish update repository
         # deploy.bash copies the source directory into the destination

@@ -29,7 +29,14 @@ Environment=LANG=en_US.UTF-8
 # root, group=seat) hands us the DRM/input/tty fds directly.
 Environment=XDG_RUNTIME_DIR=/run/sway
 Environment=XDG_SESSION_TYPE=wayland
-Environment=WLR_RENDERER=pixman
+# Renderer selection:
+#   * Deploy images (CI workflows, real Intel iGPU hardware): no override —
+#     wlroots autoselects GBM/EGL via Mesa's iris driver on the Intel iGPU.
+#   * QEMU test images (top-level Makefile): a drop-in at
+#     /etc/systemd/system/sway.service.d/10-qemu-renderer.conf pins
+#     WLR_RENDERER=pixman because wlroots' GBM path on emulated virtio-gpu
+#     is flaky. sway-autostart installs that drop-in only when
+#     MDMX_SWAY_RENDERER=pixman is set at build time (Makefile does this).
 StandardInput=tty
 StandardOutput=journal
 StandardError=journal

@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Waybar custom-module helper: emit current non-loopback IP addresses.
+
+Reads ~/.config/console-settings.ini's [display] section. When
+`show_ip_addresses` (default true) is unset or truthy, calls
+`ip -json addr show`, trims out loopback and IPv6 link-local
+addresses, and prints a single waybar JSON object. When falsy, prints
+an empty text/tooltip so the module renders as a blank slot.
+
+Waybar re-executes this script every `interval` seconds (configured in
+/etc/sway/waybar/config) — so toggling the INI key is picked up on the
+next poll without a restart.
+
+Written for /usr/libexec/console-settings-daemon/ (install_mode 0755).
+The parsing is deliberately defensive: any error reading the INI or
+`ip` falls through to a safe-empty payload rather than crashing waybar's
+status bar.
+"""
+
+from __future__ import annotations
+
+import configparser
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+CONFIG_PATH = Path.home() / ".config" / "console-settings.ini"
+FALSY = {"0", "false", "no", "off"}
+
+
+def read_toggle() -> bool:
+    """[display].show_ip_addresses — default true if missing/malformed."""
+    if not CONFIG_PATH.exists():
+        return True
+    cfg = configparser.ConfigParser()
+    try:
+        cfg.read(CONFIG_PATH)
+    except configparser.Error:
+        return True
+    raw = cfg.get("display", "show_ip_addresses", fallback="true").strip().lower()
+    return raw not in FALSY
+
+
+def collect_addresses() -> list:
+    """Run `ip -json addr show`, return [(iface, [addrs]), ...]."""
+    try:
+        proc = subprocess.run(
+            ["ip", "-json", "addr", "show"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+    except (FileNotFoundError, subprocess.SubprocessError):
+        return []
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return []
+
+    interfaces = []
+    for iface in payload:
+        name = iface.get("ifname")
+        if not name or name == "lo":
+            continue
+        if "LOOPBACK" in iface.get("flags", []):
+            continue
+        addrs = []
+        for info in iface.get("addr_info", []):
+            local = info.get("local")
+            if not local:
+                continue
+            family = info.get("family")
+            scope = info.get("scope")
+            # Skip IPv6 link-local — overwhelms the bar, rarely useful.
+            if family == "inet6" and scope == "link":
+                continue
+            addrs.append(local)
+        if addrs:
+            interfaces.append((name, addrs))
+    return interfaces
+
+
+def format_payload(interfaces: list) -> dict:
+    if not interfaces:
+        return {
+            "text": "no ip",
+            "tooltip": "No non-loopback IP addresses assigned",
+            "class": "offline",
+        }
+    text = " | ".join(f"{name} {addrs[0]}" for name, addrs in interfaces)
+    tooltip = "\n".join(
+        f"{name}: {', '.join(addrs)}" for name, addrs in interfaces
+    )
+    return {"text": text, "tooltip": tooltip, "class": "online"}
+
+
+def main() -> int:
+    if not read_toggle():
+        print(json.dumps({"text": "", "tooltip": ""}))
+        return 0
+    print(json.dumps(format_payload(collect_addresses())))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

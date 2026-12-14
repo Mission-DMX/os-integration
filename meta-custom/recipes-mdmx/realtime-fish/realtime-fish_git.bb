@@ -6,7 +6,7 @@ LICENSE = "GPL-3.0-or-later"
 LIC_FILES_CHKSUM = "file://LICENSE;md5=1ebbd3e34237af26da5dc08a4e440464"
 
 SRC_URI = "gitsm://github.com/Mission-DMX/realtime-fish.git;protocol=https;branch=event-scheduler"
-SRCREV = "e71adf0dd9dbfb18e495f47d2f8daa9d4075ae0b"
+SRCREV = "3cf99b92ee01432c77b349adf2677eee3ee3cc46"
 PV = "0.1+git${SRCPV}"
 
 S = "${WORKDIR}/git"

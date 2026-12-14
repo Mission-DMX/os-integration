@@ -52,14 +52,22 @@ jobs:
           DL_DIR = "/var/tmp/mdmx-yocto-dl"
           BB_NUMBER_THREADS = "4"
           PARALLEL_MAKE = "-j 4"
+          # Branch builds exercise the same deploy path as main — target
+          # real Intel hardware (i.e. switch MACHINE from the qemux86-64
+          # default to intel-skylake-64). See main.yml for the long form.
+          MACHINE = "intel-skylake-64"
           EOF
 
       - name: Fetch all sources
         # Three attempts to absorb transient GitHub fetch flakes on the
         # shared runner; see main.yml for the full rationale.
+        # MDMX_SWAY_RENDERER= clears the Makefile's "pixman" default so
+        # sway-autostart's do_install:append skips the QEMU-renderer
+        # drop-in. MDMX_MACHINE aligns the Makefile's deploy-path
+        # templating with the MACHINE override appended to local.conf.
         run: |
           for attempt in 1 2 3; do
-            if make fetch; then
+            if make MDMX_SWAY_RENDERER= MDMX_MACHINE=intel-skylake-64 fetch; then
               exit 0
             fi
             echo "::warning ::make fetch failed on attempt $attempt/3; retrying after short pause"
@@ -74,7 +82,7 @@ jobs:
         # rationale.
         run: |
           for attempt in 1 2 3; do
-            if make build; then
+            if make MDMX_SWAY_RENDERER= MDMX_MACHINE=intel-skylake-64 build; then
               exit 0
             fi
             echo "::warning ::make build failed on attempt $attempt/3; retrying after short pause"
@@ -83,4 +91,4 @@ jobs:
           exit 1
 
       - name: Build & sign RAUC bundle (local artifacts only)
-        run: make publish
+        run: make MDMX_SWAY_RENDERER= MDMX_MACHINE=intel-skylake-64 publish
