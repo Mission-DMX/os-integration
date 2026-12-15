@@ -35,9 +35,17 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEPLOY_DIR_DEFAULT="${REPO_ROOT}/build/tmp/deploy/images/qemux86-64"
+# Which MACHINE's deploy dir to sign artifacts in. Mirrors the top-level
+# Makefile's MDMX_MACHINE variable: defaults to qemux86-64 for local
+# Makefile-driven QEMU testing, CI workflows build for intel-skylake-64
+# and pass `MDMX_MACHINE=intel-skylake-64` through `make publish`, which
+# the `sign` target forwards into this script's env. Without this the
+# script would look under qemux86-64/ on an intel-skylake-64 build and
+# fail with "no factory image under ...".
+MDMX_MACHINE="${MDMX_MACHINE:-qemux86-64}"
+DEPLOY_DIR_DEFAULT="${REPO_ROOT}/build/tmp/deploy/images/${MDMX_MACHINE}"
 KEYS_DIR="${REPO_ROOT}/keys/signing"
-KEYRING_STAGING="${REPO_ROOT}/build/tmp/deploy/images/qemux86-64/keyring"
+KEYRING_STAGING="${DEPLOY_DIR_DEFAULT}/keyring"
 
 FACTORY_IMAGE=""
 UPDATE_IMAGE=""

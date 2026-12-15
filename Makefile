@@ -118,14 +118,17 @@ build-debug: $(BUILD_DIR)/init build/conf/local.conf build/conf/bblayers.conf bu
 # files/ directory without touching signature files (which don't exist
 # yet on a fresh checkout).
 $(KEYS_DIR)/trust-bundle.pem:
-	./sign-images.sh --stage-keyring
+	MDMX_MACHINE=$(MDMX_MACHINE) ./sign-images.sh --stage-keyring
 
 # Sign the built artifacts (factory WIC, update ext4, RAUC bundle) with
 # the hybrid RSA-4096 + ML-DSA-65 CMS scheme and stage the keyring for
 # meta-rauc's rauc-conf. Idempotent — skips work when signatures are
-# already fresh.
+# already fresh. MDMX_MACHINE is passed through so the script looks in
+# the right tmp/deploy/images/<machine>/ directory — the CI deploy path
+# builds intel-skylake-64 and would otherwise fail against the hardcoded
+# qemux86-64 default.
 sign: build-bundle
-	./sign-images.sh
+	MDMX_MACHINE=$(MDMX_MACHINE) ./sign-images.sh
 
 # Assemble build/os-updates/ from the signed RAUC bundle(s) and a
 # manifest.json keyed on /etc/mdmx-build-timestamp. The directory can
