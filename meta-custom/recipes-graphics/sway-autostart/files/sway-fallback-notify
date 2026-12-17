@@ -1,0 +1,29 @@
+#!/bin/sh
+# sway-fallback-notify — emit a desktop notification the first time
+# after sway launches with a pixman software renderer because its
+# earlier GPU-rendering attempt failed. Launched from the sway config
+# via 55-renderer-fallback.conf.
+#
+# The launcher (sway-launcher) drops /run/sway/renderer-fallback before
+# re-execing sway with WLR_RENDERER=pixman. This script consumes the
+# flag — the notification fires once per boot, on the first successful
+# sway session after a fallback, and stays silent for every normal
+# user-triggered sway restart (sway reload etc.) within the same boot.
+
+FLAG=/run/sway/renderer-fallback
+[ -f "$FLAG" ] || exit 0
+
+# Give mako (sway's notification daemon, auto-started by 40-mako.conf)
+# and the user session bus a moment to come up before sending; without
+# the sleep notify-send can race ahead and hit the bus before mako is
+# listening, silently dropping the notification.
+sleep 3
+
+/usr/bin/notify-send \
+    --urgency=critical \
+    --icon=dialog-warning \
+    --app-name=sway \
+    "Degraded renderer" \
+    "GPU-accelerated drawing failed; falling back to the pixman software renderer. UI performance will be reduced. See /run/sway/launcher.log."
+
+rm -f "$FLAG"

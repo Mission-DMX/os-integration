@@ -84,6 +84,42 @@ python () {
     initramfs = d.getVar('INITRAMFS_IMAGE')
     if initramfs and d.getVar('PN') != initramfs:
         d.appendVarFlag('do_rootfs', 'depends', ' %s:do_image_complete' % initramfs)
+    # Same ordering problem as the initramfs: mdmx_install_microcode
+    # pulls microcode.cpio out of DEPLOY_DIR_IMAGE and would race
+    # intel-microcode's do_deploy without an explicit task dep. Only
+    # add the dep when the MACHINE actually enables intel-ucode — on
+    # qemux86-64 intel-microcode isn't even in the build graph.
+    if bb.utils.contains('MACHINE_FEATURES', 'intel-ucode', True, False, d):
+        d.appendVarFlag('do_rootfs', 'depends', ' intel-microcode:do_deploy')
+}
+
+mdmx_install_microcode () {
+    # Intel-only: copy the microcode CPIO deployed by the intel-microcode
+    # recipe into /boot so GRUB can load it as a pre-initrd. The
+    # linux-intel kernel on 12th/13th-gen (Alder/Raptor Lake) can trip
+    # silent CPU hangs ("blinking underscore at 0,0 right after GRUB")
+    # when it runs on factory microcode; the kernel's early-init CPIO
+    # scanner picks up kernel/x86/microcode/GenuineIntel.bin from the
+    # first initrd and applies updates before anything else runs.
+    #
+    # Skipped when MACHINE_FEATURES doesn't carry `intel-ucode`
+    # (qemux86-64 and non-Intel targets), when we're building the
+    # initramfs image itself, and when the rootfs has no /boot (some
+    # minimal/container images). The do_rootfs[depends] below guarantees
+    # the CPIO is deployed before we try to copy it.
+    if [ "${PN}" = "${INITRAMFS_IMAGE}" ]; then
+        return
+    fi
+    if [ ! -d ${IMAGE_ROOTFS}/boot ]; then
+        return
+    fi
+    if ! ${@bb.utils.contains('MACHINE_FEATURES', 'intel-ucode', 'true', 'false', d)}; then
+        return
+    fi
+    if [ ! -e ${DEPLOY_DIR_IMAGE}/microcode.cpio ]; then
+        bbfatal "mdmx_install_microcode: MACHINE_FEATURES has intel-ucode but ${DEPLOY_DIR_IMAGE}/microcode.cpio is missing — intel-microcode:do_deploy didn't run?"
+    fi
+    install -m 0644 ${DEPLOY_DIR_IMAGE}/microcode.cpio ${IMAGE_ROOTFS}/boot/intel-ucode.img
 }
 
 mdmx_motd_symlink () {
@@ -171,6 +207,23 @@ EOF
 # instead; adding this fstab entry both mounts it where rauc expects and
 # makes mount.sh's "skip partitions already in /etc/fstab" branch fire,
 # so the automount under /run/media stops.
+mdmx_sanitize_fstab () {
+    # systemd-fstab-generator trips over base-files' stock /dev/root
+    # line ("/dev/root / auto ro 1 0") on this image — fstype "auto"
+    # has no .mount unit it can emit and modern generators fail the
+    # whole pass rather than warn, printing
+    #   systemd-fstab-generator failed with exit status 1.
+    # in the boot log. The kernel already mounts / via
+    # root=PARTLABEL=rootfsA on the cmdline, so the fstab entry is pure
+    # legacy noise. Drop it entirely; every remaining stock entry
+    # (proc, devpts, tmpfs /run, tmpfs /var/volatile) is either already
+    # mounted by systemd before fstab runs or still valid.
+    if [ ! -e ${IMAGE_ROOTFS}/etc/fstab ]; then
+        return
+    fi
+    sed -i '/^\/dev\/root[[:space:]]/d' ${IMAGE_ROOTFS}/etc/fstab
+}
+
 mdmx_fstab_boot_efi () {
     if [ ! -d ${IMAGE_ROOTFS} ] || [ ! -e ${IMAGE_ROOTFS}/etc/fstab ]; then
         return
@@ -186,4 +239,33 @@ PARTLABEL=esp   /boot/efi   vfat   defaults,nofail,umask=0007,uid=0,gid=0   0   
 EOF
 }
 
-ROOTFS_POSTPROCESS_COMMAND:append = " mdmx_install_initrd; mdmx_motd_symlink; mdmx_create_mountpoints; mdmx_write_build_timestamp; mdmx_persistent_journal; mdmx_fstab_boot_efi;"
+# Mask systemd units that the base image enables but that always fail
+# (or race) on this console. Both are symlinks to /dev/null, which
+# systemd reads as "unit is masked — refuse to start it, even on
+# dependency pull-in" — strictly stronger than `systemctl disable` and
+# survives any subsequent preset re-enable. Scoped to image postprocess
+# so it runs at rootfs assembly (after packages install the units) and
+# survives into the shipped image.
+mdmx_mask_failing_services () {
+    if [ ! -d ${IMAGE_ROOTFS}/etc/systemd/system ]; then
+        return
+    fi
+    # busybox-klogd reads /dev/kmsg to forward kernel messages to a
+    # logger — but systemd-journald already claims /dev/kmsg on this
+    # image (Storage=persistent, see mdmx_persistent_journal). Only one
+    # reader is allowed; the busybox unit therefore starts, hits -EBUSY,
+    # and lands in failed state on every boot. journald's log is the
+    # authoritative one anyway.
+    ln -sf /dev/null ${IMAGE_ROOTFS}/etc/systemd/system/busybox-klogd.service
+
+    # systemd-networkd-wait-online blocks multi-user.target until EVERY
+    # configured interface has a routable address, timing out at 2 min
+    # when the box boots without a cable plugged in — a routine condition
+    # on bench / installer hardware. The MissionDMX console doesn't need
+    # the network up before login (DHCP continues in the background and
+    # waybar's custom/ipaddr module reflects state once addresses land),
+    # so block the unit so it stops failing noisily.
+    ln -sf /dev/null ${IMAGE_ROOTFS}/etc/systemd/system/systemd-networkd-wait-online.service
+}
+
+ROOTFS_POSTPROCESS_COMMAND:append = " mdmx_install_initrd; mdmx_install_microcode; mdmx_motd_symlink; mdmx_create_mountpoints; mdmx_write_build_timestamp; mdmx_persistent_journal; mdmx_sanitize_fstab; mdmx_fstab_boot_efi; mdmx_mask_failing_services;"

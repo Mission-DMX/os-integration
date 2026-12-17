@@ -1,0 +1,125 @@
+#!/bin/sh
+# sway-launcher — try GPU-accelerated rendering first, fall back to the
+# pixman software renderer (plus a user-visible desktop notification) if
+# the GPU attempt either crashes sway early OR silently degrades to
+# Mesa's kms_swrast fallback. Used by sway.service's ExecStart so the
+# same rootfs works on real Intel iGPUs AND on QEMU with virtio-gpu —
+# no build-time knob to flip.
+#
+# Two failure modes are detected inside the FAST_FAIL_WINDOW:
+#
+#   1. Hard crash — sway exits non-zero within the window. Classic
+#      GBM init blowup; the wait+rc path at the bottom handles it.
+#
+#   2. Silent kms_swrast fallback — Mesa cushions the EGL init failure
+#      and hands wlroots a software EGL context backed by llvmpipe.
+#      sway stays up on CPU, no exit to detect, but the user has a
+#      session that pretends to be GPU-rendered. We grep sway's stderr
+#      for the characteristic libEGL/wlroots error signatures; if any
+#      appear we kill the current attempt and re-exec with
+#      WLR_RENDERER=pixman so wlroots uses its own, leaner pixman path
+#      instead of swrast.
+#
+# In both cases we drop /run/sway/renderer-fallback, which the sway
+# config.d entry 55-renderer-fallback.conf picks up to fire the
+# notification from the fresh pixman session.
+#
+# A clean exit (rc=0) OR a session that stayed up past the probe window
+# is treated as a working session — no fallback, just propagate the
+# exit code and let systemd Restart= decide.
+#
+# The flag file lives on /run (tmpfs) so a reboot resets detection; the
+# next cold boot probes GPU again. If GPU fails every time (QEMU
+# without a usable GBM path, e.g.) the user sees the notification once
+# per boot — intentional, so a hardware-regression-in-production is
+# surfaced loudly rather than silently degrading performance forever.
+
+set -u
+
+FAST_FAIL_WINDOW=10
+FLAG_DIR=/run/sway
+FALLBACK_FLAG="${FLAG_DIR}/renderer-fallback"
+LAUNCHER_LOG="${FLAG_DIR}/launcher.log"
+
+# Stderr patterns that mean EGL/GBM init failed under us. libEGL
+# emits the "falling back to kms_swrast" line when the hardware path
+# is dead; wlroots echoes the raw eglInitialize() return via its EGL
+# wrapper. `failed to create dri2 screen` is the Mesa-side signature
+# that precedes both. An alternation keeps the grep single-pass and
+# the pattern easy to extend without re-ordering.
+EGL_FAILURE_PATTERN='EGL_NOT_INITIALIZED|falling back to kms_swrast|failed to create dri2 screen'
+
+mkdir -p "$FLAG_DIR"
+
+# TZ for waybar's clock — same rationale as the original ExecStart.
+. /etc/profile.d/mdmx-tz.sh 2>/dev/null || true
+
+# Ignore INT/QUIT so a Ctrl-C bleed from KD_TEXT VT state can't kill
+# the wrapper (and therefore the whole sway session). POSIX preserves
+# SIG_IGN across exec, so sway inherits it. See sway.service for the
+# long form of this rationale.
+trap "" INT QUIT
+
+run_sway_pixman_exec() {
+    export WLR_RENDERER=pixman
+    exec /usr/bin/dbus-run-session -- /usr/bin/sway
+}
+
+# Already fell back once this boot — skip the probe, go straight to
+# pixman. The notify helper in 55-renderer-fallback.conf still fires
+# because the flag is only cleared by sway-fallback-notify after the
+# notification actually lands.
+if [ -f "$FALLBACK_FLAG" ]; then
+    run_sway_pixman_exec
+fi
+
+# First attempt: no WLR_RENDERER override — wlroots autoselects
+# GBM/EGL. Truncate the log so the EGL pattern scan below can't match
+# stale output left over from a previous boot that shared the tmpfs
+# (unlikely with /run clearing on reboot but cheap insurance).
+: > "$LAUNCHER_LOG"
+/usr/bin/dbus-run-session -- /usr/bin/sway 2>>"$LAUNCHER_LOG" &
+SWAY_PID=$!
+start=$(date +%s)
+
+# Fast-fail probe: once per second for FAST_FAIL_WINDOW seconds,
+# either (a) catch sway exiting early via a break so the wait at
+# the bottom harvests its rc, or (b) catch Mesa's silent swrast
+# fallback via the stderr pattern and force pixman.
+i=0
+while [ "$i" -lt "$FAST_FAIL_WINDOW" ]; do
+    sleep 1
+    i=$((i + 1))
+    if ! kill -0 "$SWAY_PID" 2>/dev/null; then
+        break
+    fi
+    if grep -qE "$EGL_FAILURE_PATTERN" "$LAUNCHER_LOG"; then
+        printf '[%s] GPU probe: EGL init failed under swrast fallback — forcing pixman\n' \
+            "$(date -Iseconds)" >> "$LAUNCHER_LOG"
+        touch "$FALLBACK_FLAG"
+        kill -TERM "$SWAY_PID" 2>/dev/null
+        wait "$SWAY_PID" 2>/dev/null
+        run_sway_pixman_exec
+    fi
+done
+
+# Still alive after the probe — the GPU path is actually working.
+# Otherwise sway exited inside the window and we're here right after
+# the `break`. Either way, harvest the real exit code.
+wait "$SWAY_PID"
+rc=$?
+end=$(date +%s)
+elapsed=$((end - start))
+
+# Long session or clean logout → no fallback needed.
+if [ "$rc" -eq 0 ] || [ "$elapsed" -gt "$FAST_FAIL_WINDOW" ]; then
+    exit "$rc"
+fi
+
+# Early non-zero exit that wasn't preceded by an EGL pattern match
+# (pure sway crash on the GPU path). Flag + restart under pixman +
+# notify.
+printf '[%s] sway early exit rc=%d elapsed=%ds — forcing pixman\n' \
+    "$(date -Iseconds)" "$rc" "$elapsed" >> "$LAUNCHER_LOG"
+touch "$FALLBACK_FLAG"
+run_sway_pixman_exec

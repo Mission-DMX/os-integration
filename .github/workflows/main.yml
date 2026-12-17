@@ -145,13 +145,13 @@ jobs:
         # build. Three attempts with a short backoff turns a flake into
         # a non-event; a real breakage still fails the job.
         #
-        # MDMX_SWAY_RENDERER= clears the Makefile's "pixman" default so
-        # sway-autostart's do_install:append skips installing the
-        # QEMU-renderer drop-in. Deploy images use GBM/EGL via Mesa's
-        # iris driver on the Intel iGPU.
+        # MDMX_MACHINE aligns the Makefile's deploy-path templating with
+        # the MACHINE override appended to local.conf. The sway renderer
+        # is chosen at runtime by sway-launcher (GPU first, pixman +
+        # notification on fallback) so no build-time flag is needed.
         run: |
           for attempt in 1 2 3; do
-            if make MDMX_SWAY_RENDERER= MDMX_MACHINE=intel-skylake-64 fetch; then
+            if make MDMX_MACHINE=intel-skylake-64 fetch; then
               exit 0
             fi
             echo "::warning ::make fetch failed on attempt $attempt/3; retrying after short pause"
@@ -172,7 +172,7 @@ jobs:
         # a job failure; a flake clears on attempt two or three.
         run: |
           for attempt in 1 2 3; do
-            if make MDMX_SWAY_RENDERER= MDMX_MACHINE=intel-skylake-64 build; then
+            if make MDMX_MACHINE=intel-skylake-64 build; then
               exit 0
             fi
             echo "::warning ::make build failed on attempt $attempt/3; retrying after short pause"
@@ -181,7 +181,7 @@ jobs:
           exit 1
 
       - name: Build & sign RAUC bundle, stage update repo
-        run: make MDMX_SWAY_RENDERER= MDMX_MACHINE=intel-skylake-64 publish
+        run: make MDMX_MACHINE=intel-skylake-64 publish
 
       - name: Stage factory image under a clean name
         run: |

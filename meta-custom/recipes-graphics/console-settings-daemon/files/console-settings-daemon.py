@@ -434,44 +434,72 @@ def expected_sway_identifier(id_path: str) -> str:
     return _sanitize_sway_name(expected_override_name(id_path))
 
 
-def scan_touchscreens(i3: i3ipc.Connection) -> Dict[str, str]:
+def scan_touchscreens(
+    i3: i3ipc.Connection,
+    settle_timeout_s: float = 5.0,
+    poll_interval_s: float = 0.3,
+) -> Dict[str, str]:
     """Return {id_path: sway_identifier} for all currently connected touchscreens.
 
     Uses pyudev to walk /sys/class/input, cross-references each touchscreen's
     ID_PATH against the identifiers sway sees via get_inputs. Devices without
     the quirks-shipped name override are still enumerated (they just appear
     under their vendor-model name instead of the per-port one).
+
+    Retries the sway side of the lookup for up to `settle_timeout_s`
+    (polling every `poll_interval_s`) when udev reports a touchscreen
+    that sway hasn't yet added to its get_inputs() list. This daemon is
+    exec'd straight out of a sway config.d entry (60-console-settings.conf)
+    and therefore races libinput's device enumeration on boot — calling
+    get_inputs() a few hundred ms too early comes back with an empty
+    touch list, which makes diagnose() see the stored touch_map entries
+    as "stored touchscreen X not present" and re-fires the first-run
+    wizard on every boot. The udev side (ID_PATH / NAME) is stable the
+    moment the device node exists, so only the sway lookup needs to
+    retry.
     """
     import pyudev
-
-    sway_inputs = {
-        d.identifier: d for d in i3.get_inputs() if d.type == "touch"
-    }
+    import time
 
     ctx = pyudev.Context()
-    result: Dict[str, str] = {}
+
+    # Collect udev touchscreens once — the id_paths + device names don't
+    # change on the sub-5s timescale we're racing.
+    udev_touches: List[Tuple[str, str]] = []  # (id_path, dev_name)
+    seen_paths: set = set()
     for dev in ctx.list_devices(subsystem="input"):
         if dev.properties.get("ID_INPUT_TOUCHSCREEN") != "1":
             continue
         id_path = dev.properties.get("ID_PATH")
-        if not id_path:
+        if not id_path or id_path in seen_paths:
             continue
-        if id_path in result:
-            continue  # same device shows up as both inputN and eventN
-        wanted_name = _sanitize_sway_name(expected_override_name(id_path))
-        match = next(
-            (
-                ident for ident in sway_inputs
-                if ident.endswith(":" + wanted_name)
-            ),
-            None,
-        )
-        # Fall back to any touch input matching device name roughly, so a
-        # unit without the quirks rename in effect yet (first-boot pre-
-        # restart) still works.
-        if match is None:
-            dev_name = dev.properties.get("NAME", "").strip('"')
-            if dev_name:
+        seen_paths.add(id_path)
+        dev_name = dev.properties.get("NAME", "").strip('"')
+        udev_touches.append((id_path, dev_name))
+
+    if not udev_touches:
+        return {}
+
+    deadline = time.monotonic() + settle_timeout_s
+    result: Dict[str, str] = {}
+    while True:
+        sway_inputs = {
+            d.identifier: d for d in i3.get_inputs() if d.type == "touch"
+        }
+        result = {}
+        for id_path, dev_name in udev_touches:
+            wanted_name = _sanitize_sway_name(expected_override_name(id_path))
+            match = next(
+                (
+                    ident for ident in sway_inputs
+                    if ident.endswith(":" + wanted_name)
+                ),
+                None,
+            )
+            # Fall back to any touch input matching device name roughly, so a
+            # unit without the quirks rename in effect yet (first-boot pre-
+            # restart) still works.
+            if match is None and dev_name:
                 sanitized = _sanitize_sway_name(dev_name)
                 match = next(
                     (
@@ -480,9 +508,19 @@ def scan_touchscreens(i3: i3ipc.Connection) -> Dict[str, str]:
                     ),
                     None,
                 )
-        if match is not None:
-            result[id_path] = match
-    return result
+            if match is not None:
+                result[id_path] = match
+        if len(result) == len(udev_touches) or time.monotonic() >= deadline:
+            if len(result) < len(udev_touches):
+                missing = [p for p, _ in udev_touches if p not in result]
+                logger.warning(
+                    "touchscreen scan: %d/%d matched after %.1fs; sway still "
+                    "doesn't know about %s — diagnose() will treat these as "
+                    "missing",
+                    len(result), len(udev_touches), settle_timeout_s, missing,
+                )
+            return result
+        time.sleep(poll_interval_s)
 
 
 # ---------- apply ----------
@@ -1548,12 +1586,38 @@ class Wizard:
         from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
 
         display = Gdk.Display.get_default()
+        # Key gdk_monitors by CONNECTOR name (DP-1, HDMI-A-1, …), which is
+        # what sway reports as output.name — the two namespaces finally
+        # agree. `get_model()` returns the *display's* marketing name
+        # (e.g. "Dell U2415"), which used to be the key here and almost
+        # never matched sway's connector, so GtkLayerShell.set_monitor
+        # was never called and every calibration overlay piled up on the
+        # compositor's default output. That's what made the wizard
+        # advertise "Step 1/2/3/4" on the same physical monitor and in
+        # turn mapped each touchscreen to the wrong sway output,
+        # producing user-visible off-by-one-output taps (clicking the
+        # power button triggered the OSK that sits next to it, etc.).
+        # Fall back to the model name only when the GDK build is too
+        # old to expose get_connector() (<3.24, not expected here).
         gdk_monitors: Dict[str, "Gdk.Monitor"] = {}
         for i in range(display.get_n_monitors()):
             mon = display.get_monitor(i)
+            conn = mon.get_connector() if hasattr(mon, "get_connector") else None
             model = mon.get_model() or ""
-            if model:
+            if conn:
+                gdk_monitors[conn] = mon
+            # Keep model as a secondary key so a sway build/version that
+            # happens to report the model as output.name still resolves.
+            if model and model not in gdk_monitors:
                 gdk_monitors[model] = mon
+        missing = [o for o in self._outputs if o not in gdk_monitors]
+        if missing:
+            logger.warning(
+                "calibration: no GDK monitor match for sway outputs %s "
+                "(available keys: %s) — overlays on those outputs will "
+                "land wherever the compositor picks",
+                missing, sorted(gdk_monitors),
+            )
 
         windows: List["Gtk.Window"] = []
         for output in self._outputs:
