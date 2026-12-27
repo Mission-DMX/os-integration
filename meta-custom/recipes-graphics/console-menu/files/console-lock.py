@@ -14,11 +14,35 @@ Expected PIN lives in ``~/.config/console-settings.ini`` under
 provisioned unit can always be unlocked. ``--change-pin`` walks the
 operator through current → new → confirm and rewrites the config
 atomically (0600).
+
+Display power while locked
+--------------------------
+A locked console has nothing to show, so the locker also drives the
+outputs' power state (``swaymsg output * power off|on``, i.e. DPMS):
+
+* as soon as the compositor confirms the lock, all outputs are switched
+  off (``--change-pin`` keeps them on, the operator is about to type);
+* any user input (pointer motion, button, touch, key, scroll) switches
+  them back on. Input made while the screens are dark (and for
+  ``WAKE_GRACE_SECONDS`` after) only wakes them: it was made blind and
+  must not press a PIN-pad key;
+* if the session is still locked ``BLANK_IDLE_SECONDS`` after the last
+  input, the outputs are switched off again;
+* unlocking (or the locker exiting for any other reason) always
+  switches the outputs back on and cancels the timer, so an unlocked
+  session is never blanked by this script.
+
+This lives in the locker rather than in a session-wide swayidle because
+"locked" is only known here (sway.service has no logind session, so
+there is no lock/unlock signal to hook), and because other session-lock
+clients — mdmx-update-installer — must keep their screens lit.
 """
 
 import argparse
 import configparser
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -36,6 +60,75 @@ CONFIG_PATH = Path.home() / ".config" / "console-settings.ini"
 DEFAULT_PIN = "0000"
 MIN_PIN_LENGTH = 4
 MAX_PIN_LENGTH = 32
+
+# Seconds without any user input after which a still-locked session has
+# its outputs switched off again.
+BLANK_IDLE_SECONDS = 60
+# Input arriving this soon after the lock engaged is ignored instead of
+# waking the screens: it is the tail of the click/tap that picked "Lock
+# Screen" (the hand leaving the mouse, the pointer re-entering the new
+# lock surface), not somebody coming back to the console.
+LOCK_SETTLE_SECONDS = 1.0
+# The same after every later switch-off, but short: it only has to
+# outlast pointer events the compositor may synthesize while it
+# reconfigures the outputs, which would otherwise wake them right away.
+BLANK_SETTLE_SECONDS = 0.3
+# After waking the screens, input keeps being swallowed for this long:
+# it covers the release of the tap/click/key that did the waking and an
+# impatient second tap on a panel that has not lit up yet.
+WAKE_GRACE_SECONDS = 0.5
+# While the outputs are off, the pointer position is compared this often
+# as a second way of noticing mouse movement (see Locker._poll_pointer).
+POINTER_POLL_MS = 250
+
+# GDK event types that count as "the user did something". Deliberately
+# excludes ENTER/LEAVE/FOCUS: the compositor synthesizes those when the
+# lock surfaces are mapped, without anybody touching the console.
+_INPUT_EVENTS = frozenset({
+    Gdk.EventType.MOTION_NOTIFY,
+    Gdk.EventType.BUTTON_PRESS,
+    Gdk.EventType.DOUBLE_BUTTON_PRESS,
+    Gdk.EventType.TRIPLE_BUTTON_PRESS,
+    Gdk.EventType.BUTTON_RELEASE,
+    Gdk.EventType.KEY_PRESS,
+    Gdk.EventType.KEY_RELEASE,
+    Gdk.EventType.SCROLL,
+    Gdk.EventType.TOUCH_BEGIN,
+    Gdk.EventType.TOUCH_UPDATE,
+    Gdk.EventType.TOUCH_END,
+    Gdk.EventType.TOUCH_CANCEL,
+    Gdk.EventType.TOUCHPAD_SWIPE,
+    Gdk.EventType.TOUCHPAD_PINCH,
+})
+
+
+def set_outputs_power(on: bool) -> bool:
+    """Switch every sway output on or off (DPMS). True on success.
+
+    ``power off`` keeps the outputs in sway's layout, so the lock
+    surfaces stay mapped and keep receiving input while dark — which is
+    what lets a touch/key/pointer event wake the screens again. swaymsg
+    finds the compositor through $SWAYSOCK, inherited from sway via
+    waybar → console-menu.
+    """
+    cmd = ["swaymsg", "-q", "output", "*", "power", "on" if on else "off"]
+    try:
+        result = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        sys.stderr.write(f"console-lock: {' '.join(cmd)} failed: {exc}\n")
+        return False
+    if result.returncode != 0:
+        sys.stderr.write(
+            f"console-lock: {' '.join(cmd)} exited {result.returncode}\n"
+        )
+        return False
+    return True
 
 
 def load_pin() -> str:
@@ -116,6 +209,17 @@ class Locker:
     """
 
     def __init__(self, change_pin: bool) -> None:
+        # Lock straight into darkness, except when the operator asked
+        # to change the PIN and is about to type on the pad.
+        self._blank_on_lock = not change_pin
+        self._locked = False          # compositor confirmed the lock
+        self._blanked = False         # we switched the outputs off
+        self._settle_until = 0        # monotonic µs; see *_SETTLE_SECONDS
+        self._swallow_until = 0       # monotonic µs; see WAKE_GRACE_SECONDS
+        self._last_input = 0          # monotonic µs of the last user input
+        self._idle_source: Optional[int] = None
+        self._poll_source: Optional[int] = None
+        self._pointer_at_blank: Optional[tuple] = None
         self._stage = "current" if change_pin else "unlock"
         self._entered = ""
         self._pending_new_pin: Optional[str] = None
@@ -145,6 +249,21 @@ class Locker:
             Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
         )
 
+        # See every input event before GTK routes it to a widget: that
+        # is where blanked screens are woken, the waking gesture is
+        # swallowed and the idle timer is fed.
+        Gdk.Event.handler_set(self._on_gdk_event)
+        # A terminated locker leaves the session locked (by protocol),
+        # but must not leave it locked *and* dark. PRIORITY_DEFAULT on
+        # purpose: at a higher priority than GDK's event source GLib
+        # dispatches us without running GDK's check(), leaving its
+        # wl_display_prepare_read() unbalanced, and the gdk_flush() in
+        # gtk_main()'s exit path then blocks forever.
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            GLib.unix_signal_add(
+                GLib.PRIORITY_DEFAULT, signum, self._on_terminate
+            )
+
         self._lock = GtkSessionLock.prepare_lock()
         self._lock.connect("locked", self._on_locked)
         self._lock.connect("finished", self._on_finished)
@@ -164,7 +283,12 @@ class Locker:
             self._lock.new_surface(window, monitor)
             window.show_all()
 
-        Gtk.main()
+        try:
+            Gtk.main()
+        finally:
+            # Whatever ended the main loop (unlock, refused lock,
+            # signal, exception): never exit with the outputs off.
+            self._stop_blanking()
         return 0
 
     # ---------- window construction ----------
@@ -173,6 +297,20 @@ class Locker:
         window = Gtk.Window()
         window.set_app_paintable(True)
         window.set_can_focus(True)
+        # GDK drops input events no window selected before they reach
+        # _on_gdk_event. A plain GtkWindow selects neither pointer
+        # motion nor scroll, so ask for everything that should wake
+        # the screens — on every output, not just the one with the pad.
+        window.add_events(
+            Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.SCROLL_MASK
+            | Gdk.EventMask.SMOOTH_SCROLL_MASK
+            | Gdk.EventMask.TOUCH_MASK
+            | Gdk.EventMask.KEY_PRESS_MASK
+            | Gdk.EventMask.KEY_RELEASE_MASK
+        )
 
         outer = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
@@ -265,6 +403,119 @@ class Locker:
             return True
         return False
 
+    # ---------- display power while locked ----------
+
+    def _on_gdk_event(self, event: Gdk.Event, *_user_data) -> None:
+        if event.type in _INPUT_EVENTS and not self._accept_input():
+            return
+        Gtk.main_do_event(event)
+
+    def _accept_input(self) -> bool:
+        """Account for one user-input event; False means swallow it."""
+        now = GLib.get_monotonic_time()
+        if self._blanked:
+            if now >= self._settle_until:
+                self._wake()
+            return False
+        self._last_input = now
+        return now >= self._swallow_until
+
+    def _blank(self, settle_seconds: float = BLANK_SETTLE_SECONDS) -> None:
+        if self._blanked or not self._locked:
+            return
+        self._settle_until = GLib.get_monotonic_time() + int(
+            settle_seconds * 1e6
+        )
+        # Only enter the blanked state if sway really took the command;
+        # otherwise the first tap on a visibly lit pad would be eaten.
+        if not set_outputs_power(False):
+            self._arm_idle_timer()  # try again after the next idle period
+            return
+        self._blanked = True
+        self._pointer_at_blank = self._pointer_position()
+        if self._poll_source is None:
+            self._poll_source = GLib.timeout_add(
+                POINTER_POLL_MS, self._poll_pointer
+            )
+
+    @staticmethod
+    def _pointer_position() -> Optional[tuple]:
+        display = Gdk.Display.get_default()
+        seat = display.get_default_seat() if display is not None else None
+        pointer = seat.get_pointer() if seat is not None else None
+        if pointer is None:
+            return None
+        _screen, x, y = pointer.get_position()
+        return (x, y)
+
+    def _poll_pointer(self) -> bool:
+        """Wake on mouse movement that GDK is not reporting as events.
+
+        GDK queues pointer-motion events until the window's frame clock
+        ticks, and that clock is frozen for as long as a frame GTK drew
+        is waiting for its frame callback — which a switched-off output
+        never sends. Keys, touches and buttons are delivered regardless,
+        but plain mouse movement would then never reach _on_gdk_event.
+        The device position is updated straight from the Wayland event,
+        so it is compared here instead.
+        """
+        if self._blanked:
+            position = self._pointer_position()
+            if GLib.get_monotonic_time() < self._settle_until:
+                self._pointer_at_blank = position
+            elif position != self._pointer_at_blank:
+                self._wake()
+        if not self._blanked:
+            self._poll_source = None
+        return self._blanked
+
+    def _wake(self) -> None:
+        self._blanked = False
+        self._swallow_until = GLib.get_monotonic_time() + int(
+            WAKE_GRACE_SECONDS * 1e6
+        )
+        set_outputs_power(True)
+        self._arm_idle_timer()
+
+    def _arm_idle_timer(self) -> None:
+        self._last_input = GLib.get_monotonic_time()
+        if self._idle_source is None:
+            self._idle_source = GLib.timeout_add_seconds(
+                BLANK_IDLE_SECONDS, self._on_idle_timeout
+            )
+
+    def _on_idle_timeout(self) -> bool:
+        # One-shot source, re-armed for the remainder if there was input
+        # in the meantime — cheaper than re-creating a GLib source for
+        # every pointer-motion event.
+        self._idle_source = None
+        idle_us = GLib.get_monotonic_time() - self._last_input
+        remaining_ms = BLANK_IDLE_SECONDS * 1000 - idle_us // 1000
+        if remaining_ms > 0:
+            self._idle_source = GLib.timeout_add(
+                remaining_ms, self._on_idle_timeout
+            )
+        else:
+            self._blank()
+        return False
+
+    def _stop_blanking(self) -> None:
+        """Cancel the idle timer and make sure the outputs are on."""
+        self._locked = False
+        for attr in ("_idle_source", "_poll_source"):
+            source = getattr(self, attr)
+            if source is not None:
+                GLib.source_remove(source)
+                setattr(self, attr, None)
+        if self._blanked:
+            self._blanked = False
+            set_outputs_power(True)
+
+    def _on_terminate(self) -> bool:
+        self._stop_blanking()
+        Gtk.main_quit()
+        return False
+
     # ---------- stage transitions ----------
 
     def _submit(self) -> None:
@@ -347,6 +598,10 @@ class Locker:
         # is actually flushed — without it GTK can exit while the
         # request is still queued client-side and the session stays
         # locked with no owner.
+        #
+        # Outputs back on and idle timer cancelled first: once unlocked
+        # nothing here may switch the displays off any more.
+        self._stop_blanking()
         if self._lock is not None:
             self._lock.unlock_and_destroy()
             display = Gdk.Display.get_default()
@@ -355,10 +610,13 @@ class Locker:
         Gtk.main_quit()
 
     def _on_locked(self, _lock) -> None:
-        # Intentionally empty — the surfaces are already up and the UI
-        # is live. Kept so the "locked" signal is connected (some
-        # compositors log warnings if it isn't).
-        pass
+        # The surfaces are already up and the UI is live; from here on
+        # the session is locked and the outputs follow user activity.
+        self._locked = True
+        if self._blank_on_lock:
+            self._blank(LOCK_SETTLE_SECONDS)
+        else:
+            self._arm_idle_timer()
 
     def _on_finished(self, _lock) -> None:
         # Compositor refused the lock (another lock owner, protocol
@@ -367,6 +625,7 @@ class Locker:
         sys.stderr.write(
             "console-lock: compositor sent 'finished' — not locking\n"
         )
+        self._stop_blanking()
         Gtk.main_quit()
 
 

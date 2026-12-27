@@ -7,6 +7,8 @@ The lock screen is a small PyGObject app built on gtk-session-lock, which \
 speaks the Wayland ext-session-lock-v1 protocol so the compositor hides \
 every other client and refuses to unlock until we say so — bypassable \
 overlay-layer approaches (gtk-layer-shell, etc.) don't apply. \
+While locked, the locker switches the outputs off via swaymsg and back on \
+for one minute on user input (see README.md). \
 PIN stored in ~/.config/console-settings.ini (default 0000)."
 
 LICENSE = "BSD-3-Clause"
@@ -44,8 +46,11 @@ REQUIRED_DISTRO_FEATURES = "wayland polkit gobject-introspection gobject-introsp
 #                       "libgtk-3.0"; bitbake RDEPENDS resolves against
 #                       the recipe name, not the debian-renamed one.
 #   * ttf-dejavu-sans — matches the fuzzel/waybar fonts already in use
+#   * sway            — swaymsg, which console-lock uses to switch the
+#                       outputs off/on while the session is locked
 RDEPENDS:${PN} = " \
     fuzzel \
+    sway \
     systemd \
     polkit \
     python3-core \
