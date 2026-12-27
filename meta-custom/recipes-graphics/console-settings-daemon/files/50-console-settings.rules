@@ -1,23 +1,25 @@
-// Grants the desktop `user` account three actions needed by
-// console-settings-daemon when it commits the wizard result:
-//   * pkexec on the install-touch-quirks helper — rewrites
-//     /var/lib/console-settings/local-overrides.quirks after validating
-//     the JSON payload against a strict allow-list;
-//   * systemd manage-units on sway.service — the quirks file only takes
-//     effect when libinput next opens the device, so the wizard restarts
-//     sway as its final step;
-//   * timedate1 set-timezone — called via `timedatectl set-timezone`
-//     during both the wizard commit and the fast path (when the stored
-//     zone differs from the current one).
-// All three are allow-no-password: the operator is already physically
-// present at a sway session, and there is no stronger auth factor on
-// this kiosk.
+// Grants the desktop `user` account the actions console-settings-daemon
+// needs when it commits the wizard result or repairs the touch mapping:
+//   * pkexec on the install-touch-rules helper. It rewrites the udev
+//     rules under /var/lib/console-settings/ that give each touch panel
+//     its calibration matrix (after validating the JSON payload against
+//     a strict allow-list), re-triggers udev, and restarts sway.service
+//     itself, because libinput only reads the matrix when the compositor
+//     opens the device. Note that this grant is per program path:
+//     `pkexec systemctl ...` is a different program and is NOT covered,
+//     which is why the helper does the restart;
+//   * systemd manage-units on sway.service, for a plain
+//     `systemctl restart sway.service` from the session;
+//   * timedate1 set-timezone (unused while the rootfs is read-only; the
+//     zone travels via TZ).
+// All are allow-no-password: the operator is already physically present
+// at a sway session, and there is no stronger auth factor on this kiosk.
 polkit.addRule(function (action, subject) {
     if (subject.user !== "user") {
         return;
     }
     if (action.id === "org.freedesktop.policykit.exec"
-        && action.lookup("program") === "/usr/libexec/console-settings-daemon/install-touch-quirks") {
+        && action.lookup("program") === "/usr/libexec/console-settings-daemon/install-touch-rules") {
         return polkit.Result.YES;
     }
     if (action.id === "org.freedesktop.systemd1.manage-units"

@@ -1,0 +1,18 @@
+[Unit]
+Description=Bind touch panels to their monitors before the compositor starts
+# The per-panel calibration matrices are udev properties. The rules that
+# set them live on the writable userdata partition (the rootfs is
+# read-only), so they have to be copied into /run/udev/rules.d and the
+# input devices re-evaluated on every boot. libinput reads the property
+# when sway opens the device, hence Before=sway.service.
+After=local-fs.target systemd-udevd.service systemd-udev-trigger.service
+Before=sway.service
+ConditionPathExists=/var/lib/console-settings/90-mdmx-touch.rules
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/console-settings-daemon/install-touch-rules --boot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

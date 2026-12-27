@@ -3,26 +3,35 @@
 
 Autostarted by sway via /etc/sway/config.d/60-console-settings.conf. Reads
 ~/.config/console-settings.ini for the saved xkb layout/variant, system
-timezone, and per-output touchscreen mapping. If complete and the stored
-hardware is still present it pushes everything into sway via i3ipc and
-exits (the timezone is applied out-of-band — mdmx-tz.sh, sourced from
-sway.service and /etc/profile.d, reads this INI and exports TZ, because
-the rootfs is RO so timedatectl can't rewrite /etc/localtime). Otherwise
-it opens a GTK3 wizard: a
-layout dropdown, a timezone dropdown, then a per-output "touch this screen"
-calibrator whose device identification is done via evdev (sway's identifier
-is <vendor>:<product>:<name> and collapses on duplicate models, see
-sway/input/input-manager.c:68-92 — the libinput quirks file written at commit
-time rewrites each device's name based on its stable udev ID_PATH so the
-daemon's fast path on the next sway start can address each device uniquely).
+timezone, and the touch panel assigned to each monitor. If the settings are
+complete and the attached hardware is the hardware that was calibrated, it
+pushes the keyboard layout into sway via i3ipc, checks that the touch
+mapping is live, and exits (the timezone is applied out-of-band: mdmx-tz.sh,
+sourced from sway.service and /etc/profile.d, reads this INI and exports TZ,
+because the rootfs is RO so timedatectl can't rewrite /etc/localtime).
+Otherwise it opens a GTK3 wizard and asks only for what is missing: a layout
+dropdown and a timezone dropdown when those are unset, and a per-monitor
+"touch this screen" calibrator when the set of attached monitors or touch
+panels differs from the calibrated one.
+
+Touch mapping: every panel on the console is the same USB model, and sway's
+identifier is <vendor>:<product>:<name>, so `input <id> map_to_output` cannot
+address one panel. Instead each panel (keyed by its udev ID_PATH, i.e. its
+USB port) gets a libinput calibration matrix through a udev rule written by
+the install-touch-rules pkexec helper. A panel that is not mapped to an
+output spans the bounding box of the whole output layout; the matrix scales
+and shifts that onto one monitor. libinput reads the property when the
+compositor opens the device, so new matrices need a sway restart.
 """
 
 from __future__ import annotations
 
 import argparse
 import configparser
+import hashlib
 import json
 import logging
+import logging.handlers
 import os
 import re
 import shutil
@@ -31,6 +40,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -41,9 +51,16 @@ import i3ipc
 
 CONFIG_PATH = Path.home() / ".config" / "console-settings.ini"
 BASE_LST = Path("/usr/share/X11/xkb/rules/base.lst")
-QUIRKS_HELPER = "/usr/libexec/console-settings-daemon/install-touch-quirks"
-# INI keys are flat; nested data uses dotted keys.
-TOUCH_KEY_PREFIX = "touch_map."
+TOUCH_HELPER = "/usr/libexec/console-settings-daemon/install-touch-rules"
+# stderr lands in /run/sway/launcher.log, which the launcher truncates on
+# every sway start. The touch commit restarts sway, so keep a small copy
+# that survives it.
+LOG_PATH = Path.home() / ".local" / "state" / "console-settings" / "daemon.log"
+# Remembers that this boot already restarted sway for a given set of
+# matrices, so a mapping that refuses to become live cannot loop.
+RESTART_GUARD = Path.home() / ".cache" / "console-settings" / "restart-guard"
+TOUCH_SECTION = "touch"
+IDENTITY_MATRIX: Tuple[float, ...] = (1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
 # Regex guards against INI-level injection into sway's command parser. Layout
 # names can be comma-separated (e.g. "us,de") so comma is allowed.
 LAYOUT_RE = re.compile(r"^[A-Za-z0-9_,]+$")
@@ -280,17 +297,14 @@ def set_input_section(
     cfg: configparser.ConfigParser,
     layout: str,
     variant: str,
-    touch_map: Dict[str, str],
 ) -> None:
-    # Remove the old section entirely so stale touch_map.* keys for outputs
-    # the user skipped don't linger.
+    # Rebuild the section so keys from older images (touch_map.<connector>)
+    # don't linger; the touch assignment lives in [touch] now.
     if cfg.has_section("input"):
         cfg.remove_section("input")
     cfg.add_section("input")
     cfg.set("input", "keyboard_layout", layout)
     cfg.set("input", "keyboard_variant", variant)
-    for output, id_path in touch_map.items():
-        cfg.set("input", TOUCH_KEY_PREFIX + output, id_path)
 
 
 def set_time_section(cfg: configparser.ConfigParser, timezone: str) -> None:
@@ -303,14 +317,6 @@ def get_time_section(cfg: configparser.ConfigParser) -> Dict[str, str]:
     if not cfg.has_section("time"):
         return {}
     return dict(cfg.items("time"))
-
-
-def parse_touch_map(items: Dict[str, str]) -> Dict[str, str]:
-    out: Dict[str, str] = {}
-    for key, value in items.items():
-        if key.startswith(TOUCH_KEY_PREFIX):
-            out[key[len(TOUCH_KEY_PREFIX):]] = value
-    return out
 
 
 def get_fonts_section(cfg: configparser.ConfigParser) -> Dict[str, str]:
@@ -405,122 +411,393 @@ def apply_timezone(timezone: str) -> None:
     logger.info("timezone %s saved to %s", timezone, CONFIG_PATH)
 
 
+# ---------- touch state (what was calibrated) ----------
+
+def _ini_json(value) -> str:
+    # ConfigParser interpolates '%'; escape it so arbitrary monitor names
+    # survive the round trip.
+    return json.dumps(value, sort_keys=True).replace("%", "%%")
+
+
+def load_touch_state(cfg: configparser.ConfigParser) -> Optional[Dict]:
+    """Return {"outputs": [...], "panels": [...], "map": {output: panel|None}}.
+
+    None means the touch mapping has never been calibrated (or the stored
+    data is unusable, which is handled the same way: ask again).
+    """
+    if not cfg.has_section(TOUCH_SECTION):
+        return None
+    try:
+        outputs = json.loads(cfg.get(TOUCH_SECTION, "outputs"))
+        panels = json.loads(cfg.get(TOUCH_SECTION, "panels"))
+        mapping = json.loads(cfg.get(TOUCH_SECTION, "map"))
+    except (configparser.Error, ValueError) as exc:
+        logger.warning("stored touch state unreadable (%s); recalibrating", exc)
+        return None
+    ok = (
+        isinstance(outputs, list) and all(isinstance(o, str) for o in outputs)
+        and isinstance(panels, list)
+        and all(isinstance(p, str) and ID_PATH_RE.match(p) for p in panels)
+        and isinstance(mapping, dict)
+        and all(
+            isinstance(k, str)
+            and (v is None or (isinstance(v, str) and ID_PATH_RE.match(v)))
+            for k, v in mapping.items()
+        )
+    )
+    if not ok:
+        logger.warning("stored touch state malformed; recalibrating")
+        return None
+    return {"outputs": outputs, "panels": panels, "map": mapping}
+
+
+def set_touch_state(
+    cfg: configparser.ConfigParser,
+    outputs: List[Dict],
+    panels: List[str],
+    touch_map: Dict[str, str],
+) -> Dict:
+    """Record the hardware that was just calibrated and return the state.
+
+    Every attached monitor gets an entry, with None for one the operator
+    skipped: a monitor without a touch panel is a decision, not a gap that
+    should re-open the wizard on the next boot.
+    """
+    state = {
+        "outputs": sorted(o["identity"] for o in outputs),
+        "panels": sorted(panels),
+        "map": {o["identity"]: touch_map.get(o["identity"]) for o in outputs},
+    }
+    if cfg.has_section(TOUCH_SECTION):
+        cfg.remove_section(TOUCH_SECTION)
+    cfg.add_section(TOUCH_SECTION)
+    # Older images kept the assignment as [input] touch_map.<connector>.
+    if cfg.has_section("input"):
+        for key in [k for k in cfg.options("input") if k.startswith("touch_map.")]:
+            cfg.remove_option("input", key)
+    for key in ("outputs", "panels", "map"):
+        cfg.set(TOUCH_SECTION, key, _ini_json(state[key]))
+    return state
+
+
 # ---------- hardware scan ----------
 
-def _sanitize_sway_name(name: str) -> str:
-    # Mirrors sway's input_device_get_identifier: spaces or non-printables
-    # become underscores. ASCII whitespace handling matches strip + per-char.
-    stripped = name.strip()
-    return "".join(
-        "_" if (c == " " or not c.isprintable()) else c for c in stripped
+_warned_outputs: set = set()
+
+
+def scan_outputs(i3: i3ipc.Connection) -> List[Dict]:
+    """Active sway outputs as {name, identity, rect, transform}.
+
+    `name` is the connector (DP-4), which is only good for this session:
+    Thunderbolt/MST connectors are renumbered freely. `identity` is sway's
+    own "make model serial" string, which follows the physical monitor.
+    Monitors that share one identity (no usable serial) fall back to the
+    connector name so they stay distinguishable.
+    """
+    outs: List[Dict] = []
+    for o in i3.get_outputs():
+        data = getattr(o, "ipc_data", {}) or {}
+        if not data.get("active"):
+            continue
+        rect = data.get("rect") or {}
+        identity = " ".join(
+            f"{data.get('make') or ''} {data.get('model') or ''} "
+            f"{data.get('serial') or ''}".split()
+        )
+        outs.append({
+            "name": data.get("name") or "",
+            "identity": identity,
+            "rect": (
+                int(rect.get("x", 0)), int(rect.get("y", 0)),
+                int(rect.get("width", 0)), int(rect.get("height", 0)),
+            ),
+            "transform": data.get("transform") or "normal",
+        })
+    counts: Dict[str, int] = {}
+    for o in outs:
+        counts[o["identity"]] = counts.get(o["identity"], 0) + 1
+    for o in outs:
+        if not o["identity"] or counts[o["identity"]] > 1:
+            if o["name"] not in _warned_outputs:   # scanned repeatedly while waiting
+                _warned_outputs.add(o["name"])
+                logger.warning(
+                    "output %s has no unique make/model/serial (%r); "
+                    "identifying it by connector name, which may change "
+                    "between boots", o["name"], o["identity"],
+                )
+            o["identity"] = f"connector:{o['name']}"
+    return outs
+
+
+def _touch_nodes():
+    """Yield (udev device) for every touchscreen event node."""
+    import pyudev
+
+    for dev in pyudev.Context().list_devices(subsystem="input"):
+        if dev.properties.get("ID_INPUT_TOUCHSCREEN") != "1":
+            continue
+        if not (dev.sys_name or "").startswith("event"):
+            continue
+        id_path = dev.properties.get("ID_PATH")
+        if id_path and ID_PATH_RE.match(id_path):
+            yield dev
+
+
+def scan_panels() -> List[str]:
+    """Sorted udev ID_PATHs of the attached touch panels.
+
+    ID_PATH encodes the USB port chain, so it is unique per panel even
+    though all panels report the same vendor, product and name, and it is
+    available as soon as the device node exists. Sway is deliberately not
+    consulted: its identifier cannot tell the panels apart.
+    """
+    return sorted({dev.properties.get("ID_PATH") for dev in _touch_nodes()})
+
+
+def hardware_changes(
+    stored: Optional[Dict], outputs: List[Dict], panels: List[str]
+) -> List[str]:
+    """Reasons to (re)run the touch calibration; empty = hardware unchanged."""
+    if stored is None:
+        return ["touch panels not calibrated yet"] if panels else []
+    reasons: List[str] = []
+    now_out = {o["identity"] for o in outputs}
+    was_out = set(stored["outputs"])
+    for ident in sorted(now_out - was_out):
+        reasons.append(f"new monitor {ident}")
+    for ident in sorted(was_out - now_out):
+        reasons.append(f"monitor {ident} no longer attached")
+    now_pan, was_pan = set(panels), set(stored["panels"])
+    for p in sorted(now_pan - was_pan):
+        reasons.append(f"new touch panel {p}")
+    for p in sorted(was_pan - now_pan):
+        reasons.append(f"touch panel {p} no longer attached")
+    return reasons
+
+
+def wait_for_stored_hardware(
+    i3: i3ipc.Connection,
+    stored: Dict,
+    timeout_s: float = 8.0,
+    poll_interval_s: float = 0.5,
+) -> Tuple[List[Dict], List[str]]:
+    """Give late hardware a chance before declaring that it changed.
+
+    Monitors behind Thunderbolt adapters and USB panels behind hubs can
+    show up after sway has started this daemon. Only called when the first
+    look disagrees with the stored state, so the normal start pays nothing.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        outputs, panels = scan_outputs(i3), scan_panels()
+        if not hardware_changes(stored, outputs, panels):
+            logger.info("calibrated hardware is complete after a short wait")
+            return outputs, panels
+        if time.monotonic() >= deadline:
+            return outputs, panels
+        time.sleep(poll_interval_s)
+
+
+# ---------- touch mapping (calibration matrices) ----------
+
+def layout_matrices(
+    outputs: List[Dict], touch_map: Dict[str, Optional[str]], panels: List[str]
+) -> Dict[str, Tuple[float, ...]]:
+    """{panel id_path: libinput calibration matrix} for the current layout.
+
+    wlroots maps an unmapped absolute device onto the bounding box of the
+    output layout, so (width/W, 0, x/W, 0, height/H, y/H) lands a panel on
+    exactly its monitor's rectangle. The result depends on where sway put
+    each monitor, which is why it is recomputed on every start instead of
+    being stored.
+    """
+    if not outputs:
+        return {}
+    x0 = min(o["rect"][0] for o in outputs)
+    y0 = min(o["rect"][1] for o in outputs)
+    total_w = max(o["rect"][0] + o["rect"][2] for o in outputs) - x0
+    total_h = max(o["rect"][1] + o["rect"][3] for o in outputs) - y0
+    if total_w <= 0 or total_h <= 0:
+        return {}
+    by_identity = {o["identity"]: o for o in outputs}
+    result: Dict[str, Tuple[float, ...]] = {}
+    for identity, id_path in touch_map.items():
+        out = by_identity.get(identity)
+        if out is None or not id_path or id_path not in panels:
+            continue
+        if out["transform"] != "normal":
+            logger.warning(
+                "output %s is rotated/flipped (%s); the touch matrix only "
+                "handles position and size, touches there will be off",
+                out["name"], out["transform"],
+            )
+        x, y, w, h = out["rect"]
+        result[id_path] = (
+            w / total_w, 0.0, (x - x0) / total_w,
+            0.0, h / total_h, (y - y0) / total_h,
+        )
+    return result
+
+
+def _matrix_close(a, b, tol: float = 1e-3) -> bool:
+    return len(a) == len(b) and all(abs(x - y) <= tol for x, y in zip(a, b))
+
+
+def read_udev_matrices() -> Dict[str, Tuple[float, ...]]:
+    """{panel id_path: matrix} as udev currently hands it to libinput."""
+    result: Dict[str, Tuple[float, ...]] = {}
+    for dev in _touch_nodes():
+        raw = dev.properties.get("LIBINPUT_CALIBRATION_MATRIX")
+        matrix = IDENTITY_MATRIX
+        if raw:
+            try:
+                parsed = tuple(float(v) for v in raw.split())
+                if len(parsed) == 6:
+                    matrix = parsed
+            except ValueError:
+                pass
+        result[dev.properties.get("ID_PATH")] = matrix
+    return result
+
+
+def sway_matrices_match(
+    i3: i3ipc.Connection,
+    wanted: List[Tuple[float, ...]],
+    settle_timeout_s: float = 5.0,
+    poll_interval_s: float = 0.3,
+) -> Optional[bool]:
+    """Does the running compositor use `wanted` (one matrix per panel)?
+
+    Sway cannot say which matrix belongs to which panel (the identifiers
+    are identical), so this compares the two collections; which panel gets
+    which matrix is decided by udev and checked there. Returns None when
+    sway has not listed all panels or does not report matrices, i.e. when
+    there is nothing to conclude.
+    """
+    deadline = time.monotonic() + settle_timeout_s
+    while True:
+        live = []
+        complete = True
+        for d in i3.get_inputs():
+            if d.type != "touch":
+                continue
+            m = (getattr(d, "ipc_data", {}) or {}).get("libinput", {}) \
+                .get("calibration_matrix")
+            if isinstance(m, list) and len(m) == 6:
+                live.append(tuple(float(v) for v in m))
+            else:
+                complete = False
+        if complete and len(live) >= len(wanted):
+            break
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "sway lists %d touch device(s) with a matrix, expected %d; "
+                "cannot verify the live mapping", len(live), len(wanted),
+            )
+            return None
+        time.sleep(poll_interval_s)
+    remaining = list(live)
+    for w in wanted:
+        hit = next((m for m in remaining if _matrix_close(m, w)), None)
+        if hit is None:
+            return False
+        remaining.remove(hit)
+    return True
+
+
+def push_touch_rules(
+    desired: Dict[str, Tuple[float, ...]], restart_sway: bool
+) -> None:
+    """Hand the matrices to the root helper (udev rules + optional restart)."""
+    payload = {
+        "panels": [
+            {"id_path": p, "matrix": list(desired[p])} for p in sorted(desired)
+        ],
+        "restart_sway": restart_sway,
+    }
+    logger.info(
+        "writing touch rules for %d panel(s) via pkexec%s",
+        len(desired), ", then restarting sway" if restart_sway else "",
+    )
+    subprocess.run(
+        ["pkexec", TOUCH_HELPER],
+        input=json.dumps(payload).encode("utf-8"),
+        check=True,
     )
 
 
-def expected_override_name(id_path: str) -> str:
-    """Device name that libinput reports after our quirks file applies.
-
-    Must survive sway's name mangling without collapsing to the same
-    string as another device's name, so we keep the id_path verbatim
-    (minus characters sway would strip).
-    """
-    return f"MDMX Touch {id_path}"
-
-
-def expected_sway_identifier(id_path: str) -> str:
-    # libinput reports vendor/product as 0 for the quirks-renamed virtual
-    # name path; sway's format is "%d:%d:%s". Vendor/product come from the
-    # real device, so match on name only — call sites look this up by
-    # substring match against actual get_inputs() output.
-    return _sanitize_sway_name(expected_override_name(id_path))
+def _restart_token(desired: Dict[str, Tuple[float, ...]]) -> str:
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        boot_id = "unknown-boot"
+    digest = hashlib.sha256(
+        json.dumps({k: list(v) for k, v in sorted(desired.items())}).encode()
+    ).hexdigest()[:16]
+    return f"{boot_id} {digest}"
 
 
-def scan_touchscreens(
+def _note_restart(desired: Dict[str, Tuple[float, ...]]) -> None:
+    try:
+        RESTART_GUARD.parent.mkdir(parents=True, exist_ok=True)
+        RESTART_GUARD.write_text(_restart_token(desired) + "\n")
+    except OSError as exc:
+        logger.warning("could not write %s (%s)", RESTART_GUARD, exc)
+
+
+def _already_restarted_for(desired: Dict[str, Tuple[float, ...]]) -> bool:
+    try:
+        return RESTART_GUARD.read_text().strip() == _restart_token(desired)
+    except OSError:
+        return False
+
+
+def ensure_touch_mapping(
     i3: i3ipc.Connection,
-    settle_timeout_s: float = 5.0,
-    poll_interval_s: float = 0.3,
-) -> Dict[str, str]:
-    """Return {id_path: sway_identifier} for all currently connected touchscreens.
+    outputs: List[Dict],
+    panels: List[str],
+    touch_map: Dict[str, Optional[str]],
+) -> bool:
+    """Make sure every panel drives its own monitor. True = sway is restarting.
 
-    Uses pyudev to walk /sys/class/input, cross-references each touchscreen's
-    ID_PATH against the identifiers sway sees via get_inputs. Devices without
-    the quirks-shipped name override are still enumerated (they just appear
-    under their vendor-model name instead of the per-port one).
-
-    Retries the sway side of the lookup for up to `settle_timeout_s`
-    (polling every `poll_interval_s`) when udev reports a touchscreen
-    that sway hasn't yet added to its get_inputs() list. This daemon is
-    exec'd straight out of a sway config.d entry (60-console-settings.conf)
-    and therefore races libinput's device enumeration on boot — calling
-    get_inputs() a few hundred ms too early comes back with an empty
-    touch list, which makes diagnose() see the stored touch_map entries
-    as "stored touchscreen X not present" and re-fires the first-run
-    wizard on every boot. The udev side (ID_PATH / NAME) is stable the
-    moment the device node exists, so only the sway lookup needs to
-    retry.
+    The stored assignment (monitor -> panel) is stable, the matrices are
+    not: sway lays monitors out in the order they come up, and that order
+    can differ between boots. So recompute them for the layout at hand and
+    compare with what udev and the compositor currently use. A mismatch is
+    repaired without asking anyone; it costs one sway restart, at a point
+    where nothing has been started in the session yet.
     """
-    import pyudev
-    import time
-
-    ctx = pyudev.Context()
-
-    # Collect udev touchscreens once — the id_paths + device names don't
-    # change on the sub-5s timescale we're racing.
-    udev_touches: List[Tuple[str, str]] = []  # (id_path, dev_name)
-    seen_paths: set = set()
-    for dev in ctx.list_devices(subsystem="input"):
-        if dev.properties.get("ID_INPUT_TOUCHSCREEN") != "1":
-            continue
-        id_path = dev.properties.get("ID_PATH")
-        if not id_path or id_path in seen_paths:
-            continue
-        seen_paths.add(id_path)
-        dev_name = dev.properties.get("NAME", "").strip('"')
-        udev_touches.append((id_path, dev_name))
-
-    if not udev_touches:
-        return {}
-
-    deadline = time.monotonic() + settle_timeout_s
-    result: Dict[str, str] = {}
-    while True:
-        sway_inputs = {
-            d.identifier: d for d in i3.get_inputs() if d.type == "touch"
-        }
-        result = {}
-        for id_path, dev_name in udev_touches:
-            wanted_name = _sanitize_sway_name(expected_override_name(id_path))
-            match = next(
-                (
-                    ident for ident in sway_inputs
-                    if ident.endswith(":" + wanted_name)
-                ),
-                None,
-            )
-            # Fall back to any touch input matching device name roughly, so a
-            # unit without the quirks rename in effect yet (first-boot pre-
-            # restart) still works.
-            if match is None and dev_name:
-                sanitized = _sanitize_sway_name(dev_name)
-                match = next(
-                    (
-                        ident for ident in sway_inputs
-                        if ident.endswith(":" + sanitized)
-                    ),
-                    None,
-                )
-            if match is not None:
-                result[id_path] = match
-        if len(result) == len(udev_touches) or time.monotonic() >= deadline:
-            if len(result) < len(udev_touches):
-                missing = [p for p, _ in udev_touches if p not in result]
-                logger.warning(
-                    "touchscreen scan: %d/%d matched after %.1fs; sway still "
-                    "doesn't know about %s — diagnose() will treat these as "
-                    "missing",
-                    len(result), len(udev_touches), settle_timeout_s, missing,
-                )
-            return result
-        time.sleep(poll_interval_s)
+    if not panels:
+        return False
+    desired = layout_matrices(outputs, touch_map, panels)
+    wanted = [desired.get(p, IDENTITY_MATRIX) for p in panels]
+    udev_now = read_udev_matrices()
+    udev_ok = all(
+        _matrix_close(udev_now.get(p, IDENTITY_MATRIX), w)
+        for p, w in zip(panels, wanted)
+    )
+    sway_ok = sway_matrices_match(i3, wanted) if udev_ok else False
+    if udev_ok and sway_ok is not False:
+        logger.info("touch mapping in place for %d panel(s)", len(desired))
+        return False
+    if _already_restarted_for(desired):
+        logger.error(
+            "touch matrices still not live after a restart in this boot "
+            "(udev ok: %s, compositor ok: %s); not restarting again",
+            udev_ok, sway_ok,
+        )
+        return False
+    logger.info(
+        "touch matrices out of date for the current layout (udev ok: %s, "
+        "compositor ok: %s)", udev_ok, sway_ok,
+    )
+    _note_restart(desired)
+    try:
+        push_touch_rules(desired, restart_sway=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        logger.error("touch rules helper failed: %s", exc)
+        return False
+    return True
 
 
 # ---------- apply ----------
@@ -533,11 +810,8 @@ def _run_sway_cmd(i3: i3ipc.Connection, cmd: str) -> None:
             logger.error("sway rejected %r: %s", cmd, getattr(r, "error", "?"))
 
 
-def apply_settings(
-    cfg: configparser.ConfigParser,
-    i3: i3ipc.Connection,
-    touchscreens: Dict[str, str],
-) -> None:
+def apply_settings(cfg: configparser.ConfigParser, i3: i3ipc.Connection) -> None:
+    """Push keyboard layout and timezone. Touch is ensure_touch_mapping()."""
     items = get_input_section(cfg)
     layout = items.get("keyboard_layout", "").strip()
     variant = items.get("keyboard_variant", "").strip()
@@ -550,27 +824,16 @@ def apply_settings(
     if timezone:
         apply_timezone(timezone)
 
-    for output, id_path in parse_touch_map(items).items():
-        identifier = touchscreens.get(id_path)
-        if identifier is None:
-            logger.warning(
-                "stored touch_map.%s=%s has no matching device; skipped",
-                output, id_path,
-            )
-            continue
-        _run_sway_cmd(
-            i3, f'input "{identifier}" map_to_output "{output}"'
-        )
-
 
 # ---------- completeness check ----------
 
-def diagnose(
-    cfg: configparser.ConfigParser,
-    outputs: List[str],
-    touchscreens: Dict[str, str],
-) -> List[str]:
-    """Return list of human-readable problems; empty list = complete."""
+def diagnose(cfg: configparser.ConfigParser) -> List[str]:
+    """Problems with the keyboard/timezone settings; empty list = complete.
+
+    Hardware is judged separately by hardware_changes(): a changed monitor
+    should re-run the touch calibration, not the keyboard and timezone
+    pages.
+    """
     problems: List[str] = []
     items = get_input_section(cfg)
 
@@ -589,17 +852,6 @@ def diagnose(
         problems.append("timezone not set")
     elif not TIMEZONE_RE.match(timezone):
         problems.append(f"invalid timezone {timezone!r}")
-
-    touch_map = parse_touch_map(items)
-    stored_paths = set(touch_map.values())
-    present_paths = set(touchscreens.keys())
-    for id_path in stored_paths - present_paths:
-        problems.append(f"stored touchscreen {id_path} not present")
-    for id_path in present_paths - stored_paths:
-        problems.append(f"touchscreen {id_path} present but not mapped")
-    for id_path in touch_map.values():
-        if not ID_PATH_RE.match(id_path):
-            problems.append(f"invalid id_path {id_path!r}")
 
     return problems
 
@@ -630,7 +882,9 @@ def list_touchscreens_evdev() -> List[Tuple[str, str]]:
     """Return [(evdev_path, id_path), …] for currently connected touchscreens.
 
     id_path is the udev ID_PATH; used both for the INI mapping and for the
-    libinput quirks file written at commit time.
+    udev rules written at commit time. This is a capability-based sweep
+    (it also returns a panel's stylus node); the caller filters it down to
+    known panels.
     """
     import evdev
     import pyudev
@@ -663,43 +917,6 @@ def list_touchscreens_evdev() -> List[Tuple[str, str]]:
             result.append((path, id_path))
         dev.close()
     return result
-
-
-# ---------- quirks helper invocation ----------
-
-def write_quirks(touch_map: Dict[str, str]) -> None:
-    """Build quirks payload and push through the pkexec helper.
-
-    Only touchscreens actually mapped to an output get an override entry;
-    the helper validates and atomically rewrites /var/lib/console-settings/
-    local-overrides.quirks (reached by libinput via the /etc/libinput
-    symlink shipped by the recipe).
-    """
-    seen: set = set()
-    entries = []
-    for id_path in touch_map.values():
-        if id_path in seen or not ID_PATH_RE.match(id_path):
-            continue
-        seen.add(id_path)
-        entries.append({
-            "id_path": id_path,
-            "override_name": expected_override_name(id_path),
-        })
-    payload = json.dumps(entries).encode("utf-8")
-    logger.info("writing quirks via pkexec for %d device(s)", len(entries))
-    subprocess.run(
-        ["pkexec", QUIRKS_HELPER],
-        input=payload,
-        check=True,
-    )
-
-
-def restart_sway() -> None:
-    logger.info("restarting sway so libinput re-reads quirks")
-    subprocess.run(
-        ["pkexec", "systemctl", "restart", "sway.service"],
-        check=True,
-    )
 
 
 # ---------- GUI wizard ----------
@@ -1035,20 +1252,24 @@ def _install_font_groups(
 
 
 class Wizard:
-    """GTK3 wizard: keyboard → timezone → optional fonts → per-output touch map."""
+    """GTK3 wizard: keyboard → timezone → optional fonts → per-monitor touch map."""
 
-    def __init__(self, outputs: List[str]):
+    def __init__(self, outputs: List[Dict], panels: List[str]):
         import gi
         gi.require_version("Gtk", "3.0")
         gi.require_version("Gdk", "3.0")
         gi.require_version("GtkLayerShell", "0.1")
         from gi.repository import Gdk, Gtk  # noqa: F401
 
-        self._outputs = outputs
+        # Connector names address the monitors for this session (overlay
+        # placement); the stable identity is what gets stored.
+        self._outputs: List[str] = [o["name"] for o in outputs]
+        self._identity: Dict[str, str] = {o["name"]: o["identity"] for o in outputs}
+        self._panels = set(panels)
         self._selected_layout: str = ""
         self._selected_variant: str = ""
         self._selected_timezone: str = ""
-        self._touch_map: Dict[str, str] = {}
+        self._touch_map: Dict[str, str] = {}  # connector -> panel id_path
         self._touch_devs: List[Tuple[str, str]] = []
         self._installed_fonts: List[str] = []
         self._fonts_decided: bool = False
@@ -1066,33 +1287,40 @@ class Wizard:
         )
 
     def run(
-        self, offer_fonts: bool = True
+        self,
+        ask_basics: bool = True,
+        offer_fonts: bool = True,
+        ask_touch: bool = True,
     ) -> Optional[Tuple[str, str, str, Dict[str, str], List[str], bool]]:
         """Return a tuple of wizard results, or None if cancelled.
 
         Tuple fields: (layout, variant, timezone, touch_map,
-        installed_font_group_ids, fonts_decided). The caller only persists
-        the font-related fields when `fonts_decided` is True — a
-        force-skipped page (offer_fonts=False) returns [] / False so the
-        existing INI isn't clobbered.
+        installed_font_group_ids, fonts_decided). Pages that were not
+        asked for leave their fields empty; the caller only persists what
+        it asked for. touch_map is {output identity: panel id_path} and
+        only holds monitors that were actually touched. The font fields
+        are persisted only when `fonts_decided` is True — a force-skipped
+        page (offer_fonts=False) returns [] / False so the existing INI
+        isn't clobbered.
         """
-        if not self._run_keyboard_page():
-            return None
-        if not self._run_timezone_page():
-            return None
+        if ask_basics:
+            if not self._run_keyboard_page():
+                return None
+            if not self._run_timezone_page():
+                return None
         if offer_fonts:
             # Dialog can't be cancelled — "Skip" is a valid exit — so no
             # return-value check here. Side effects land on
             # self._installed_fonts / self._fonts_decided.
             self._run_fonts_page()
-        if self._outputs and not self._run_touch_calibration():
+        if ask_touch and self._outputs and not self._run_touch_calibration():
             return None
         self._completed = True
         return (
             self._selected_layout,
             self._selected_variant,
             self._selected_timezone,
-            self._touch_map,
+            {self._identity[name]: p for name, p in self._touch_map.items()},
             self._installed_fonts,
             self._fonts_decided,
         )
@@ -1571,7 +1799,13 @@ class Wizard:
     # ----- touch calibration -----
 
     def _run_touch_calibration(self) -> bool:
-        self._touch_devs = list_touchscreens_evdev()
+        # A panel's finger node and its stylus node share one ID_PATH; both
+        # count as "this panel". Anything that isn't a known panel (a
+        # touchpad, a drawing tablet) is ignored.
+        self._touch_devs = [
+            (path, id_path) for path, id_path in list_touchscreens_evdev()
+            if id_path in self._panels
+        ]
         if not self._touch_devs:
             logger.info("no touchscreens detected; skipping calibration")
             return True
@@ -1582,34 +1816,35 @@ class Wizard:
         return True
 
     def _run_calibration_step(self, index: int, target_output: str) -> bool:
+        import warnings
+
         import evdev
         from gi.repository import Gdk, GLib, Gtk, GtkLayerShell
 
+        # Let GDK catch up first: a monitor that came up after the display
+        # connection was opened is only known once its events are handled.
+        while Gtk.events_pending():
+            Gtk.main_iteration()
+
         display = Gdk.Display.get_default()
+        screen = Gdk.Screen.get_default()
         # Key gdk_monitors by CONNECTOR name (DP-1, HDMI-A-1, …), which is
-        # what sway reports as output.name — the two namespaces finally
-        # agree. `get_model()` returns the *display's* marketing name
-        # (e.g. "Dell U2415"), which used to be the key here and almost
-        # never matched sway's connector, so GtkLayerShell.set_monitor
-        # was never called and every calibration overlay piled up on the
-        # compositor's default output. That's what made the wizard
-        # advertise "Step 1/2/3/4" on the same physical monitor and in
-        # turn mapped each touchscreen to the wrong sway output,
-        # producing user-visible off-by-one-output taps (clicking the
-        # power button triggered the OSK that sits next to it, etc.).
-        # Fall back to the model name only when the GDK build is too
-        # old to expose get_connector() (<3.24, not expected here).
+        # what sway reports as output.name. GTK3 has no public
+        # Gdk.Monitor.get_connector() (that is GTK4); the only accessor for
+        # the xdg-output name is the deprecated per-screen
+        # get_monitor_plug_name(). Neither get_model() (the marketing name,
+        # identical on identical monitors) nor the geometry (GDK reports
+        # 0,0 for every monitor on this wlroots) can stand in for it.
+        # Without a match GtkLayerShell.set_monitor is never called and
+        # every overlay piles up on the focused output, so the operator
+        # keeps touching the same one or two screens.
         gdk_monitors: Dict[str, "Gdk.Monitor"] = {}
-        for i in range(display.get_n_monitors()):
-            mon = display.get_monitor(i)
-            conn = mon.get_connector() if hasattr(mon, "get_connector") else None
-            model = mon.get_model() or ""
-            if conn:
-                gdk_monitors[conn] = mon
-            # Keep model as a secondary key so a sway build/version that
-            # happens to report the model as output.name still resolves.
-            if model and model not in gdk_monitors:
-                gdk_monitors[model] = mon
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            for i in range(display.get_n_monitors()):
+                conn = screen.get_monitor_plug_name(i)
+                if conn:
+                    gdk_monitors[conn] = display.get_monitor(i)
         missing = [o for o in self._outputs if o not in gdk_monitors]
         if missing:
             logger.warning(
@@ -1620,6 +1855,7 @@ class Wizard:
             )
 
         windows: List["Gtk.Window"] = []
+        hints: List["Gtk.Label"] = []
         for output in self._outputs:
             win = Gtk.Window()
             win.set_decorated(False)
@@ -1639,7 +1875,7 @@ class Wizard:
             GtkLayerShell.set_keyboard_mode(
                 win, GtkLayerShell.KeyboardMode.NONE
             )
-            body, skip_btn = self._build_calibration_body(
+            body, skip_btn, hint = self._build_calibration_body(
                 is_target=(output == target_output),
                 step=index + 1,
                 total=len(self._outputs),
@@ -1647,45 +1883,60 @@ class Wizard:
             )
             win.add(body)
             win._mdmx_skip_button = skip_btn  # type: ignore[attr-defined]
+            if hint is not None:
+                hints.append(hint)
             win.show_all()
             windows.append(win)
 
         open_devs: Dict[int, "evdev.InputDevice"] = {}
-        for path, _id_path in self._touch_devs:
+        fd_panel: Dict[int, str] = {}
+        for path, id_path in self._touch_devs:
             try:
                 d = evdev.InputDevice(path)
                 open_devs[d.fd] = d
+                fd_panel[d.fd] = id_path
             except OSError as exc:
                 logger.warning("open %s failed: %s", path, exc)
 
         state: Dict[str, object] = {"skipped": False, "id_path": None}
+        taken = set(self._touch_map.values())
+        watch_ids: Dict[int, int] = {}
 
         def on_fd_ready(fd, _condition):
             dev = open_devs.get(fd)
-            if dev is None:
-                return False
             try:
-                for ev in dev.read():
-                    # ecodes.EV_KEY=1, BTN_TOUCH=330, value=1 is press.
-                    # ABS_MT_TRACKING_ID (type=3,code=57) going non-negative
-                    # covers devices without BTN_TOUCH.
-                    if (ev.type == 1 and ev.code == 330 and ev.value == 1) \
-                       or (ev.type == 3 and ev.code == 57 and ev.value != -1):
-                        state["id_path"] = next(
-                            (p for pth, p in self._touch_devs
-                             if pth == dev.path),
-                            None,
-                        )
-                        Gtk.main_quit()
-                        return False
+                events = list(dev.read()) if dev is not None else None
             except OSError:
+                events = None
+            if events is None:
+                # Returning False removes the source; forget its id so the
+                # cleanup below doesn't remove it a second time.
+                watch_ids.pop(fd, None)
                 return False
+            for ev in events:
+                # ecodes.EV_KEY=1, BTN_TOUCH=330, value=1 is press.
+                # ABS_MT_TRACKING_ID (type=3,code=57) going non-negative
+                # covers devices without BTN_TOUCH.
+                if (ev.type == 1 and ev.code == 330 and ev.value == 1) \
+                   or (ev.type == 3 and ev.code == 57 and ev.value != -1):
+                    id_path = fd_panel[fd]
+                    if id_path in taken:
+                        # Each panel belongs to one monitor. Without this,
+                        # a second tap on an earlier screen silently gives
+                        # two monitors the same panel.
+                        for hint in hints:
+                            hint.set_text(
+                                "That screen is already assigned. Touch "
+                                "the screen showing this message."
+                            )
+                        break
+                    state["id_path"] = id_path
+                    Gtk.main_quit()
+                    break
             return True
 
-        source_ids: List[int] = [
-            GLib.io_add_watch(fd, GLib.IO_IN, on_fd_ready)
-            for fd in open_devs
-        ]
+        for fd in open_devs:
+            watch_ids[fd] = GLib.io_add_watch(fd, GLib.IO_IN, on_fd_ready)
 
         def on_skip(_btn):
             state["skipped"] = True
@@ -1698,11 +1949,8 @@ class Wizard:
 
         Gtk.main()
 
-        for sid in source_ids:
-            try:
-                GLib.source_remove(sid)
-            except Exception:
-                pass
+        for sid in watch_ids.values():
+            GLib.source_remove(sid)
         for d in open_devs.values():
             try:
                 d.close()
@@ -1711,12 +1959,14 @@ class Wizard:
         for win in windows:
             win.close()
 
-        if state["skipped"]:
-            logger.info("output %s skipped", target_output)
-            return True
+        # A touch wins over a simultaneous Skip click: the press reaches
+        # evdev before the release turns into a button click.
         if state["id_path"]:
             logger.info("output %s mapped to %s", target_output, state["id_path"])
             self._touch_map[target_output] = state["id_path"]
+            return True
+        if state["skipped"]:
+            logger.info("output %s skipped", target_output)
             return True
         logger.info("calibration step %s produced no mapping", target_output)
         return False
@@ -1735,6 +1985,7 @@ class Wizard:
         outer.set_halign(Gtk.Align.CENTER)
         outer.set_valign(Gtk.Align.CENTER)
         skip: Optional["Gtk.Button"] = None
+        hint: Optional["Gtk.Label"] = None
 
         if is_target:
             step_label = Gtk.Label(
@@ -1747,6 +1998,10 @@ class Wizard:
             target_label.get_style_context().add_class("target")
             outer.pack_start(target_label, False, False, 0)
 
+            hint = Gtk.Label(label="")
+            hint.get_style_context().add_class("prompt")
+            outer.pack_start(hint, False, False, 0)
+
             skip = Gtk.Button(label="Skip this screen (no touch here)")
             skip.get_style_context().add_class("action")
             skip.get_style_context().add_class("skip")
@@ -1758,24 +2013,40 @@ class Wizard:
             info.get_style_context().add_class("wait")
             outer.pack_start(info, False, False, 0)
 
-        return outer, skip
+        return outer, skip, hint
 
 
 # ---------- main ----------
+
+def _setup_logging() -> None:
+    fmt = "%(levelname)s %(name)s: %(message)s"
+    logging.basicConfig(level=logging.INFO, format=fmt)
+    try:
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.handlers.RotatingFileHandler(
+            LOG_PATH, maxBytes=256 * 1024, backupCount=1
+        )
+        handler.setFormatter(logging.Formatter("%(asctime)s " + fmt))
+        logging.getLogger().addHandler(handler)
+    except OSError as exc:
+        logger.warning("no persistent log at %s (%s)", LOG_PATH, exc)
+
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--reconfigure",
         action="store_true",
-        help="skip the fast path even if the INI looks complete",
+        help="run the whole wizard even if the INI looks complete",
+    )
+    parser.add_argument(
+        "--recalibrate-touch",
+        action="store_true",
+        help="re-run only the per-monitor touch calibration",
     )
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(levelname)s %(name)s: %(message)s",
-    )
+    _setup_logging()
 
     try:
         i3 = i3ipc.Connection()
@@ -1784,55 +2055,71 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     cfg = load_config()
-    outputs = [o.name for o in i3.get_outputs() if o.active]
-    touchscreens = scan_touchscreens(i3)
+    stored = load_touch_state(cfg)
+    outputs = scan_outputs(i3)
+    panels = scan_panels()
+    if stored is not None and hardware_changes(stored, outputs, panels):
+        outputs, panels = wait_for_stored_hardware(i3, stored)
 
-    problems = diagnose(cfg, outputs, touchscreens)
-    if not problems and not args.reconfigure:
-        apply_settings(cfg, i3, touchscreens)
+    basics = diagnose(cfg)
+    changes = hardware_changes(stored, outputs, panels)
+    ask_basics = bool(basics) or args.reconfigure
+    ask_touch = bool(changes) or args.reconfigure or args.recalibrate_touch
+
+    if not ask_basics and not ask_touch:
+        apply_settings(cfg, i3)
+        if stored is not None:
+            ensure_touch_mapping(i3, outputs, panels, stored["map"])
         return 0
 
-    logger.info("entering wizard: %s", "; ".join(problems) or "forced")
+    logger.info("entering wizard: %s", "; ".join(basics + changes) or "forced")
 
-    # Offer the font download page only if the user hasn't already
-    # answered it before. --reconfigure overrides and re-shows the page
-    # so an operator can install additional families later.
+    # Offer the font download page only alongside the basic pages and only
+    # if the user hasn't already answered it before. --reconfigure
+    # overrides and re-shows the page so an operator can install
+    # additional families later.
     fonts_section = get_fonts_section(cfg)
-    offer_fonts = args.reconfigure or not fonts_section.get("_decided")
+    offer_fonts = ask_basics and (
+        args.reconfigure or not fonts_section.get("_decided")
+    )
 
-    wizard = Wizard(outputs)
-    result = wizard.run(offer_fonts=offer_fonts)
+    wizard = Wizard(outputs, panels)
+    result = wizard.run(
+        ask_basics=ask_basics, offer_fonts=offer_fonts, ask_touch=ask_touch
+    )
     if result is None:
         logger.warning("wizard cancelled")
         return 1
     layout, variant, timezone, touch_map, installed_fonts, fonts_decided = result
-    set_input_section(cfg, layout, variant, touch_map)
-    set_time_section(cfg, timezone)
+    if ask_basics:
+        set_input_section(cfg, layout, variant)
+        set_time_section(cfg, timezone)
     if fonts_decided:
         mark_fonts_decision_made(cfg)
         mark_fonts_installed(cfg, installed_fonts)
+    if ask_touch:
+        stored = set_touch_state(cfg, outputs, panels, touch_map)
     save_config(cfg)
 
-    # Apply timezone before the (potential) sway restart — set-timezone
-    # survives the restart but there's no reason to make the user wait
-    # for an extra tick with a stale clock.
-    apply_timezone(timezone)
+    # Keyboard layout takes effect immediately; the timezone travels via
+    # TZ and is picked up on the next sway start.
+    apply_settings(cfg, i3)
 
-    if touch_map:
+    if stored is None:
+        return 0
+    if ask_touch and panels:
+        # A fresh assignment always goes through the helper and a restart:
+        # libinput only reads the matrices when sway opens the devices.
+        desired = layout_matrices(outputs, stored["map"], panels)
+        _note_restart(desired)
         try:
-            write_quirks(touch_map)
-        except subprocess.CalledProcessError as exc:
-            logger.error("quirks helper failed: %s", exc)
-            return 1
-        try:
-            restart_sway()
-        except subprocess.CalledProcessError as exc:
-            logger.error("sway restart failed: %s", exc)
+            push_touch_rules(desired, restart_sway=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            logger.error("touch rules helper failed: %s", exc)
             return 1
         # The restart will tear us down; return 0 as a courtesy.
         return 0
-
-    apply_settings(cfg, i3, touchscreens)
+    ensure_touch_mapping(i3, outputs, panels, stored["map"])
     return 0
 
 
