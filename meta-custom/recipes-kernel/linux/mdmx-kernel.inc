@@ -30,6 +30,7 @@ SRC_URI += "file://rauc-verity.cfg"
 SRC_URI += "file://hid-usb.cfg"
 SRC_URI += "file://intel-gpu.cfg"
 SRC_URI += "file://platform-x86-intel.cfg"
+SRC_URI += "file://usb-midi.cfg"
 
 # The Intel Xe GPU driver generates xe_wa_oob.h with a hardcoded build path.
 # This is a known upstream issue; skip the buildpaths QA check for the -src package.
